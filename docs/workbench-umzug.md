@@ -1,0 +1,77 @@
+# Umzug Prod → workbench (Stand 2026-12-07)
+
+Ziel: `workbench.felix-go.de` (Scaleway, 163.172.255.227, Debian 12, DockPanel + webhost) übernimmt alles außer spot
+und doclif. Prod (`server.felix-go.de`, 88.198.39.62) behält spot, doclif (mit minio, ollama, ocr-service), Umami,
+Mail (Hestia) und das Hestia-Panel. Entscheidungen des Users vom 2026-12-07: Ark mit Spielserver umziehen, Mail und
+Umami bleiben vorerst auf Prod, „CLI“ = CI-Runner-Pool. Der Leitstand bleibt auf dem PC des Users,
+leitstand.felix-go.de (Tunnel auf Prod) bleibt unverändert. buonanotte.events bleibt auf Prod (User, 2026-12-07).
+
+## Was umzieht
+
+| Domain / Dienst | Prod heute | DB | DNS | Bemerkung |
+|---|---|---|---|---|
+| license.felix-go.de (ControlHub/LicenseHub) | licensehub.service :8090 | felixoben_licensehub (76 MB) | Cloudflare | Update-Quelle der ScriptPress-Updater, Lizenzserver von spot (spot ruft per DNS, bleibt erreichbar) |
+| felix-go.de | scriptpress@felixgo :8092 | felixoben_sp_felixgo | Cloudflare | |
+| gta.felix-go.de | scriptpress@gta6guide :8094 | felixoben_sp_gta6guide | Cloudflare | |
+| kompass-ruhr.felix-go.de | scriptpress@kompass :8096 | felixoben_sp_kompass | Cloudflare | |
+| felix.chickenontour.de | scriptpress@chickenontour :8097 | felixoben_sp_chickenontour | rzone (Strato) | |
+| regiehub.de | scriptpress@regiehub :8098 | felixoben_sp_regiehub | Cloudflare **proxied** | Ursprung-IP in Cloudflare ändern |
+| shithead.felix-go.de | shitheadstar.service :8091 | felixoben_shitheadstar | Cloudflare | |
+| calmguide.de | statisch + calmguide.service (:8282, **läuft heute nicht**) | felixoben_calmguide | rzone | Backend inaktiv mitnehmen |
+| kriegsdienstverweigerer.com | statisch (1,4 MB) | – | rzone | |
+| scriptpress.de | statisch (Platzhalter) | – | Cloudflare | |
+| ark.felix-go.de + ASA-Spielserver | asa-panel :8765, asa-server, asa-backup.timer, asa-update | – | Cloudflare | 27 GB `/opt/asa`, Spieler verbinden sich auf neue IP (7777/udp) |
+| CI-Runner-Pool | beadskit-runner-pool + Container beadskit-ci-mysql/-mariadb | – | – | Label `spot` bleibt |
+
+ScriptPress-Seiten: Mail bleibt auf Prod. SMTP über `mail.<domain>:465` funktioniert von workbench aus unverändert.
+`MAIL_PROVISIONER=hestia` spricht die Hestia-API auf `localhost:8083` ohne Zertifikatsprüfung an. Auf workbench wird
+das Anlegen von Postfächern bis zum Mail-Umzug abgeschaltet (oder später die Hestia-API über `server.felix-go.de:8083`
+mit Zertifikatsprüfung und Firewall-Freigabe für 163.172.255.227).
+
+## Ablauf
+
+**A. Vorbereitung auf workbench (Prod unverändert)**
+1. Java 17 (wie Prod), MySQL 8.0 Community (wie Prod, nur 127.0.0.1, Daten auf `/data/mysql`).
+2. Systembenutzer und Verzeichnisse, Programme, Konfigurationen und systemd-Units per `rsync` von Prod
+   (über SSH-Agent-Weiterleitung, kein Schlüssel auf Prod). Die Dienste bleiben **gestoppt**.
+3. DB-Kopien zum Probelauf (`mysqldump --single-transaction`) einspielen, Dienste testweise starten,
+   über `curl --resolve <domain>:443:163.172.255.227` prüfen. Danach die Probe-DBs wieder leeren.
+4. webhost: `webhost add <domain> --staged` mit der passenden Vorlage. Die Zertifikate übernimmt webhost aus
+   Hestia (Kopie), bis certbot nach dem DNS-Wechsel selbst ausstellt.
+5. Cloudflare: TTL der betroffenen Einträge vorab auf 60 s stellen (User).
+
+**B. Umschalten je Gruppe (jeweils mit Freigabe des Users, kurze Auszeit)**
+1. Prod: Dienst stoppen (`systemctl stop …`, danach `disable`), letzte DB-Kopie ziehen.
+2. workbench: DB einspielen, Dienst starten, Prüfung per `--resolve`.
+3. User: A-Record auf 163.172.255.227 (regiehub.de: Ursprung in Cloudflare).
+4. workbench: `webhost ssl <domain>` (eigenes Zertifikat), Prüfung von außen.
+5. Prod: Hestia-Web-Domain auf eine Weiterleitungsseite stellen oder erst in Phase C entfernen.
+
+Reihenfolge: (1) statische Seiten: kriegsdienstverweigerer.com, scriptpress.de, calmguide.de; (2) die ScriptPress-Seiten
+einzeln; (3) shitheadstar; (4) LicenseHub (danach melden sich die Updater und spot am neuen Ort); (5) Ark
+(Spielserver gestoppt, `/opt/asa` final syncen); (6) CI-Runner-Pool (Prod drainen, dann auf workbench starten).
+
+**C. Aufräumen auf Prod (mit Freigabe, frühestens 7 Tage nach B)**
+Units deaktivieren, Hestia-Web-Domains und DBs entfernen, `/opt/<app>` archivieren (Storage Box), UFW/Hestia-Regeln
+für 7777/udp schließen.
+
+## Deploys
+
+Alle Deploy-Konfigurationen zeigen heute auf `server` mit Hestia. Nach dem Umschalten:
+- ScriptPress `deploy/sites/<name>.conf`: Host `workbench`, `HOSTING=webhost` (setzt PR ScriptPress #72 voraus).
+- LicenseHub, ShitheadStar, Ark, CalmGuide: Ziel-Host in ihren Deploy-Skripten auf `workbench` umstellen.
+- devkit/beadskit mit webhost-Weg: PR ProjectTemplate #51 mergen und verteilen.
+Bis dahin dürfen die umgezogenen Projekte **nicht** nach Prod deployt werden.
+
+## Stand
+
+| Datum | Umgezogen | Bemerkung |
+|---|---|---|
+| 2026-12-07 | scriptpress.de, felix-go.de, shithead.felix-go.de, ark.felix-go.de (+ ASA-Spielserver, 7777/udp) | Dienste auf Prod gestoppt und `disable`, DBs und Dateien final übertragen, Let's Encrypt auf workbench. Prod-Hestia: `API_ALLOWED_IP` + Firewall 8083 für 163.172.255.227 (ScriptPress-Webmail) |
+| 2026-12-07 | kriegsdienstverweigerer.com (nur Domain selbst) | `www` und NS-Wechsel zu Cloudflare stehen noch aus, danach `webhost ssl` |
+
+Gelernt: `SHOW GRANTS` über `mysql -N` verdoppelt die Backslashes in Hestias `felixoben\_…`-Grants. Rechte auf
+workbench deshalb mit `GRANT ALL ON \`<db>\`.*` neu gesetzt.
+
+Offen: license.felix-go.de, gta.felix-go.de, kompass-ruhr.felix-go.de, felix.chickenontour.de, regiehub.de,
+CI-Runner-Pool, calmguide.de (Entscheidung offen), Deploy-Ziele der umgezogenen Projekte, Aufräumen auf Prod (Phase C).
