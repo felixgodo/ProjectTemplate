@@ -11,7 +11,8 @@ hochzählen und mit `./beadskit-sync.sh --apply` verteilen.
 beads.project.sh        im Projekt: Name, Slug, Ziel-Branch, Rollen, Workspaces, Module, Repos
 beads.leitstand.mjs     im Projekt, optional: Knöpfe, Zusatzlisten, Links und Texte für den Leitstand
 scripts/beadskit/
-  bdw                   bd mit Worktree-Name als Actor
+  bdw                   bd mit Worktree-Name als Actor; vor `ready` weckt er abgelaufene Rückstellungen
+                        (`defer --until`, Status deferred), die bd selbst liegen lässt
   on-host               Einstieg für Befehle per ssh vom anderen Rechner (PATH, Projektordner)
   workers               Worker starten/hinzufügen/auslaufen/stoppen/neu starten, Chat (send),
                         drain-check, repo-for, config (JSON für den Leitstand); Tests workers.test.mjs

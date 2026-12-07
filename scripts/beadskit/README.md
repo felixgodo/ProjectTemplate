@@ -13,7 +13,8 @@ lives in `ProjectTemplate`. **Do not change it inside a project** – change it 
 beads.project.sh        in the project: name, slug, target branch, roles, workspaces, modules, repos
 beads.leitstand.mjs     in the project, optional: buttons, extra lists, links and texts for the Leitstand
 scripts/beadskit/
-  bdw                   bd with the worktree name as actor
+  bdw                   bd with the worktree name as actor; before `ready` it wakes expired deferrals
+                        (`defer --until`, status deferred), which bd itself leaves lying
   on-host               entry point for commands via ssh from the other machine (PATH, project folder)
   workers               start/add/drain/stop/restart workers, chat (send),
                         drain-check, repo-for, config (JSON for the Leitstand); tests workers.test.mjs
