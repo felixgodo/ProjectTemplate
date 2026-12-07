@@ -89,3 +89,20 @@ Vor der Neuinstallation: Dienste auf workbench gestoppt, Stand gesichert nach Pr
 
 Danach: Hestia-Vorlagen von Prod übernehmen, Web-Domains und DBs anlegen, Daten aus der Sicherung, Mail von
 felix-go.de, regiehub.de, scriptpress.de (+ gta.felix-go.de) per Hestia-Backup von Prod, PTR und SPF.
+
+## Stand 2026-12-08 (nachts): workbench mit HestiaCP
+
+- Debian 12 neu (RAID 1, `/` 225 GB), HestiaCP 1.10.10 wie Prod (ohne bind9/FTP), Admin `felixoben`
+  (Passwort in `/root/hestia-admin.txt`). Stolperstein: Scaleway legt bei der Installation einen Benutzer an, der wie
+  der Hestia-Admin heißt (vorher `userdel -r`). `umask 077` im Install-Skript macht die apt-Schlüssel unlesbar.
+  Nach dem Neustart starteten nginx/Apache vor der IP: `net.ipv4.ip_nonlocal_bind=1` + `After=network-online.target`.
+- Eigene Vorlagen von Prod (`scriptpress-*`, `licensehub`, `shitheadstar`, `asa-panel`) + `shitheadstar-upgrade.conf`.
+- `v-backup-user felixoben` auf Prod, auf workbench `v-restore-user` nur mit den umziehenden Web-Domains, den
+  Mail-Domains felix-go.de, regiehub.de, scriptpress.de, kompass-ruhr.felix-go.de und ihren DBs; danach die neueren
+  Dumps aus `/root/workbench-sicherung-20261207` darüber.
+- ScriptPress spricht die lokale Hestia-API über `https://workbench.felix-go.de:8083` (Zertifikat geprüft, Access-Keys
+  von Prod kopiert, `API_ALLOWED_IP` mit eigener IP). gta sendet über `mail.felix-go.de`.
+- Läuft: felix-go.de, gta, kompass-ruhr, regiehub.de, license, shithead, ark (+ASA), scriptpress.de,
+  kriegsdienstverweigerer.com, Mail der vier Domains.
+- Offen: felix.chickenontour.de (DNS noch Strato → Prod, Dienst dort aktiv), PTR, SPF scriptpress.de,
+  Mail-Domains auf Prod entfernen (sonst stellt Prod lokal zu), CI-Runner-Pool, Deploy-Ziele, Aufräumen auf Prod.
