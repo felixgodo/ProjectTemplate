@@ -75,3 +75,17 @@ workbench deshalb mit `GRANT ALL ON \`<db>\`.*` neu gesetzt.
 
 Offen: license.felix-go.de, gta.felix-go.de, kompass-ruhr.felix-go.de, felix.chickenontour.de, regiehub.de,
 CI-Runner-Pool, calmguide.de (Entscheidung offen), Deploy-Ziele der umgezogenen Projekte, Aufräumen auf Prod (Phase C).
+
+## Kurswechsel 2026-12-07 (abends): HestiaCP statt DockPanel
+
+Entscheidung des Users: DockPanel bringt hier nichts (Seiten passen nicht in sein Modell, Monitoring macht ControlHub).
+Prod bleibt auf HestiaCP, der DockPanel-Umbau von Prod (dockpanel-migration.md) ist eingestellt. workbench wird bei
+Scaleway mit Debian 12 neu installiert (RAID 1, `/` über die ganze Platte, kein `/data`) und bekommt HestiaCP wie Prod
+(apache2 + nginx, php-fpm 8.5, MySQL 8, exim4/dovecot, clamav, spamassassin, ohne bind9 und FTP, Admin `felixoben`).
+
+Vor der Neuinstallation: Dienste auf workbench gestoppt, Stand gesichert nach Prod `/root/workbench-sicherung-20261207`
+(DB-Dumps, /opt/scriptpress, /opt/licensehub, /var/lib/licensehub, /etc/licensehub, /opt/shitheadstar,
+/etc/shitheadstar, /srv/www, Ark `Saved/` und `config/`). Die Dienste auf Prod bleiben gestoppt (Auszeit akzeptiert).
+
+Danach: Hestia-Vorlagen von Prod übernehmen, Web-Domains und DBs anlegen, Daten aus der Sicherung, Mail von
+felix-go.de, regiehub.de, scriptpress.de (+ gta.felix-go.de) per Hestia-Backup von Prod, PTR und SPF.
