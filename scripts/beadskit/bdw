@@ -11,4 +11,15 @@ if [ -z "${BEADS_DIR-}" ] && common=$(git rev-parse --path-format=absolute --git
   BEADS_DIR=$(dirname "$common")/.beads
   export BEADS_DIR
 fi
+# Abgelaufene Rückstellungen wecken: bd 1.3 lässt ein Issue nach `bd defer --until` im Status deferred,
+# auch wenn das Datum vorbei ist (die Hilfe verspricht das Aufwachen, bd ready tut es nicht). Ohne das
+# fehlen solche Issues in `ready` und `ready --claim`, und die Worker laufen leer. Rückstellungen ohne
+# Datum (Eisfach) bleiben. Fehler hier blockieren ready nie. Abschalten mit BDW_NO_WAKE=1.
+if [ "${1-}" = ready ] && [ -z "${BDW_NO_WAKE-}" ]; then
+  # IDs ohne jq: in JSON-Strings sind Anführungszeichen maskiert, "id": trifft nur das Feld
+  ids=$(bd list --status deferred --defer-before now -n 0 --json 2>/dev/null |
+    grep -o '"id": *"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/')
+  # shellcheck disable=SC2086 # IDs ohne Leerzeichen, eine je Wort
+  [ -n "$ids" ] && bd undefer $ids >/dev/null 2>&1
+fi
 exec bd "$@"

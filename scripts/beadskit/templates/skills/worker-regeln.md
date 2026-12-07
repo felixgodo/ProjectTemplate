@@ -40,6 +40,7 @@ Metadaten am Issue: `branch`, `pr`, `fixer` (Actor des Fix-Workers).
 
 - Reservieren nur atomar: `bdw ready --claim …` oder `bdw update <id> --claim`. Scheitert das,
   hat eine andere Session den Punkt – nächsten nehmen, nie mit `--force` übernehmen.
+  `bdw ready` weckt vorher Issues, deren `defer --until` abgelaufen ist; also immer `bdw`, nicht `bd`.
 - Während der Arbeit nach jedem größeren Schritt `bdw heartbeat <id>`, damit der Claim nicht
   als verwaist gilt.
 - Abgeben: Labels/Notiz setzen, dann `bdw unclaim <id>`.
