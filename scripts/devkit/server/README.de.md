@@ -9,6 +9,9 @@ Eigenständiges Bash-Skript ohne devkit-Bibliotheken, läuft auf Debian 12 als r
 
 ## Installation
 
+Voraussetzung: nginx ≥ 1.25.1 (die Vorlagen nutzen `http2 on;`), auf Debian 12 also nginx.org mainline statt des
+Debian-Pakets (1.22). Details zum Wechsel: `docs/dockpanel-migration.md`, Abschnitt „Ergebnisse des Tests auf workbench“.
+
 ```bash
 install -m 755 webhost webhost-mail /usr/local/sbin/
 install -d -m 755 /etc/webhost/templates /etc/webhost/domains /var/www/acme

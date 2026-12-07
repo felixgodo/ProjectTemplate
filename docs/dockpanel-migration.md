@@ -157,8 +157,8 @@ Jede Phase endet mit einer Prüfung und hat einen Rückweg. Zwischen den Phasen 
    `tar` von `/home/felixoben/{web,mail,conf}`, `/etc/nginx`, `/usr/local/hestia/data`, `/etc/letsencrypt` auf die Storage Box.
 3. Platz: Die Platte ist zu 89 % voll (50 GB frei). Webroots werden einmal kopiert (Größe vorher mit `du` prüfen),
    alte Releases und Docker-Images aufräumen.
-4. Test-VM (Hetzner Cloud, Debian 12, einige Stunden): Hestia + eine Domain + ein Postfach aufsetzen, dann
-   Phasen 1–5 durchspielen. Danach erst Prod.
+4. Test auf `workbench.felix-go.de` (Scaleway, Debian 12, seit 2026-12-07, ohne Hestia, siehe „Ergebnisse des Tests auf
+   workbench“). Hestia-Daten für den Mail-Import dort nur nachgebaut. Danach erst Prod.
 
 ### Phase 1: DockPanel neben Hestia installieren
 
@@ -166,8 +166,14 @@ Jede Phase endet mit einer Prüfung und hat einen Rückweg. Zwischen den Phasen 
    `apt install ufw`, dann `ufw allow` für 22, 80, 443, 25, 465, 587, 110, 995, 143, 993, 8444, 8887 (spot-WebSocket),
    7777/udp (ASA), 53 (solange bind9 läuft), und die 8083-Regeln für die beiden Admin-Netze. Hestias iptables-Regeln
    bleiben bis Phase 6 parallel.
-2. `PANEL_PORT=8444 DOCKPANEL_VERSION=v2.243.0 bash setup.sh` (Version festhalten, nicht `curl | bash` von main).
-3. Admin-Konto mit 2FA anlegen und einen eigenen Admin-Benutzer `webhost` nur für API-Keys. Dessen Key kommt nach
+2. `git clone --depth 1 --branch v2.243.0 https://github.com/ovexro/dockpanel.git /opt/dockpanel`, dann
+   `INSTALL_FROM_RELEASE=1 DOCKPANEL_VERSION=v2.243.0 PANEL_PORT=8444 bash scripts/setup.sh </dev/null` (Version
+   festhalten, nicht `curl | bash` von main).
+3. **Sofort danach** den ersten Admin anlegen: Bis dahin legt jeder, der das Panel zuerst aufruft, den Admin an.
+   Ohne Browser: `POST http://127.0.0.1:3080/api/auth/setup` mit `{email,password}`, nur solange
+   `GET /api/auth/setup-status` `needs_setup:true` meldet. Den API-Key danach per Login-Cookie:
+   `POST /api/auth/login`, dann `POST /api/api-keys` mit `{"name":…}`. Antwort `key` = `dp_…`.
+   Admin-Konto mit 2FA anlegen und einen eigenen Admin-Benutzer `webhost` nur für API-Keys. Dessen Key kommt nach
    `/etc/webhost/dockpanel.token` (0600). Ein Benutzer ohne Admin-Rolle reicht nicht: `create_domain` verlangt
    `AdminUser`, und Konten darf ein Nicht-Admin nur auf Domains anlegen, zu denen ihm eine DockPanel-Site gehört
    (`MAIL_DOMAIN_CALLER_PREDICATE`). webhost legt keine DockPanel-Sites an.
@@ -208,7 +214,15 @@ Phase 6 bedeutungslos. Benutzer und Namen (`felixoben_*`) bleiben.
    2. `systemctl stop exim4 dovecot`, Hestia-Mail-Cron aussetzen.
    3. DockPanel-Mail installieren (`/api/mail/install`, dann `/api/mail/rspamd/install`, `/api/mail/webmail/install`).
    4. `webhost mail import-hestia felixoben`: Domains, Konten mit alten Hashes, Weiterleitungen, Maildirs.
-   5. TLS für `mail.<domain>`: Zertifikate prüfen (Postfix/Dovecot von DockPanel), ggf. `webhost ssl mail.<domain>`.
+   5. TLS: DockPanel setzt ein echtes Zertifikat nur, wenn das Panel eine Domain hat, sonst bleiben Postfix und
+      Dovecot auf Snakeoil (Clients und Roundcube lehnen ab). Deshalb das Zertifikat des Mail-Hostnamens per
+      `postconf -e smtpd_tls_cert_file=…/fullchain.pem smtpd_tls_key_file=…/privkey.pem`, Dovecot per
+      `conf.d/99-letsencrypt.conf` (`ssl_cert = <…`) und ein certbot-Deploy-Hook `systemctl reload postfix dovecot`.
+      Dazu den Port **465** (smtps) in `master.cf` freischalten: Hestia bietet ihn heute an, DockPanel nicht, und
+      Clients, die 465 nutzen, könnten sonst nicht mehr senden. Postfix bietet nur `AUTH PLAIN` an (über TLS), keinen
+      `LOGIN`-Mechanismus: alte Clients mit fest eingestelltem LOGIN prüfen.
+   5a. `/etc/postfix/main.cf` hat nach der Installation zwei `mydestination`-Zeilen (gilt die letzte: `localhost`).
+      Die erste entfernen, sonst warnt jeder `postconf`-Aufruf.
    6. Test je Domain: IMAP-Login mit altem Passwort, Senden/Empfangen extern, `webhost mail dkim <domain>`.
 2. DNS (Cloudflare/rzone): neuen DKIM-Eintrag `dockpanel._domainkey` **vorher** anlegen (beide Selector dürfen
    parallel stehen), SPF/DMARC unverändert (gleiche IP). MX bleiben.
@@ -239,6 +253,38 @@ Mail, die in der Zwischenzeit bei DockPanel ankam, liegt in `/var/vmail` und mus
 4. iptables-Regeln von Hestia entfernen (UFW bleibt), fail2ban-Jails von Hestia durch DockPanels ersetzen.
 5. `/home/felixoben/web` und `/home/felixoben/mail` nach 30 Tagen löschen.
 
+## Ergebnisse des Tests auf workbench (2026-12-07)
+
+Server `workbench.felix-go.de` (163.172.255.227): Debian 12, DockPanel v2.243.0 auf IP:8443, nginx.org mainline
+1.31.10, Docker/Mail/Webroots auf `/data` (`/` hat nur 20 GB).
+
+| Prüfung | Ergebnis |
+|---|---|
+| Installer, UFW vorbelegt | ok. UFW behält die vorbelegten Regeln, Docker liegt auf `/data/docker` (`daemon.json` vor der Installation) |
+| `webhost add` / `ssl` / `show` / `list` / `doctor` / `render --check` | ok. Let's Encrypt (RSA), HTTP/2, 80 → 443 |
+| Vorlagen static, spa, spa-api, proxy, php | ok. SPA-Fallback, `/api` ans Backend, PHP 8.2 über den php-fpm-Socket |
+| Snippet put/rm, kaputtes Snippet | ok. Kaputtes Snippet: Exit 1, `nginx -t` danach sauber |
+| `webhost mail import-hestia` (nachgebaute Hestia-Daten) | ok. Domain, Konten, Alias, Weiterleitung, Maildir, gesperrtes Konto |
+| Alte Hashes `{SHA512-CRYPT}` und `{MD5}` | **ok.** `doveadm auth test`, IMAPS und Roundcube-Login mit altem Passwort |
+| Zustellung | ok. Alias → Ziel, `forward_to` ohne Kopie, Mehrfachziel mit Kopie, DKIM-Signatur `d=<domain>` |
+| Relay von außen | abgelehnt (`454 Relay access denied`) |
+
+Funde (in den Phasen oben eingearbeitet):
+- **nginx ≥ 1.25.1 nötig:** Die Vorlagen nutzen `http2 on;`. Debians nginx 1.22 scheitert an `nginx -t`. Prod hat
+  nginx.org mainline (1.31). Beim Wechsel von Debians nginx auf das nginx.org-Paket fällt Debians `nginx.conf` weg.
+  Die nginx.org-Datei bindet `sites-enabled` (DockPanel-Panel) nicht ein und läuft als `nginx` statt `www-data`
+  (php-fpm-Socket). Also `nginx.conf` mit `user www-data` und `include sites-enabled/*` neu schreiben,
+  `conf.d/default.conf` entfernen.
+- **Erster Admin ungeschützt**, bis ihn jemand anlegt (Phase 1, Punkt 3).
+- **Mail-TLS auf Snakeoil** ohne Panel-Domain, kein Port 465, nur `AUTH PLAIN`, doppelte `mydestination`
+  (Phase 4, Punkt 5/5a).
+- `webhost mail rm` löscht das Postfach, nicht die Aliase, die darauf zeigen. Vorher die Aliase entfernen, sonst
+  laufen sie ins Leere.
+- `systemctl reload nginx` kehrt zurück, bevor die neuen Worker laufen. Prüfungen direkt nach `webhost …` brauchen
+  eine Sekunde Pause.
+- Nicht getestet: Empfang und Versand von und nach extern (PTR und DNS für workbench fehlen),
+  `webhost import-hestia` für Web-Domains gegen echtes Hestia, Deploy eines Projekts mit `HOSTING=webhost`.
+
 ## Offene Punkte und Risiken
 
 - **DockPanel ist jung** (ein Entwickler, AGPL). In seiner eigenen Feature-Liste stehen zurückgezogene
@@ -252,8 +298,8 @@ Mail, die in der Zwischenzeit bei DockPanel ankam, liegt in `/var/vmail` und mus
 - **Weiterleitungen:** DockPanels `forward_to` nimmt nur ein Ziel und ersetzt die Zustellung ins Postfach. Mehrere Ziele
   bzw. „Kopie behalten“ setzt `webhost mail import-hestia` als Alias `konto → konto,ziel…` um. Auf der Test-VM prüfen,
   dass Postfix die Kopie zustellt.
-- **Hash-Schemata:** Dass DockPanels Dovecot Hestias `{MD5}`/`{SHA512-CRYPT}`-Hashes annimmt, ist nur aus dem Code
-  abgeleitet. Auf der Test-VM mit einem echten Hestia-Postfach prüfen.
+- **Hash-Schemata:** Auf workbench geprüft. DockPanels Dovecot nimmt `{MD5}`/`{SHA512-CRYPT}` (IMAP und Roundcube).
+  Offen ist nur, ob prod-Hashes anderer Schemata existieren: vorher `cut -d: -f2 passwd | grep -o '^{[^}]*}' | sort -u`.
 - **UFW und Docker:** Docker veröffentlicht Ports an UFW vorbei. Container nur an 127.0.0.1 binden (Umami ist das schon).
 - **DKIM-Selector** wechselt von `mail` auf `dockpanel`: DNS vor dem Umschalten.
 - **Roundcube** läuft künftig im Container: Das SSO-Plugin `scriptpress_sso` muss per Volume in
