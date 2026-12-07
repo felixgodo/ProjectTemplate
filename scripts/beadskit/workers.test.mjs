@@ -707,6 +707,46 @@ test('bdw: im Worktree immer das .beads/ des Haupt-Checkouts, Actor aus dem Work
   assert.equal(out(wt, { BEADS_DIR: '/x/.beads', BEADS_ACTOR: 'user' }), '/x/.beads|user');
 });
 
+test('bdw ready weckt abgelaufene Rückstellungen, sonst nichts', () => {
+  const r = join(dir, 'bdwwake');
+  mkdirSync(join(r, 'scripts/beadskit'), { recursive: true });
+  copyFileSync(join(here, 'bdw'), join(r, 'scripts/beadskit/bdw'));
+  // Ersatz für bd: list liefert FAKE_DEFERRED (wie bd list --json), alles wird protokolliert
+  const bin = join(dir, 'bdwakebin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'bd'), `#!/bin/sh
+echo "$*" >>"$FAKE_LOG"
+case $1 in list) printf '%s' "$FAKE_DEFERRED" ;; undefer) [ -z "$FAKE_UNDEFER_FAIL" ] || exit 1 ;; esac
+`);
+  chmodSync(join(bin, 'bd'), 0o755);
+  const log = join(dir, 'bdwake.log');
+  // Notiz mit maskiertem "id": darf nicht als ID gelesen werden
+  const two = JSON.stringify([
+    { id: 'x-1', status: 'deferred', notes: 'Rückfrage {"id": "x-99"}', defer_until: '2026-11-19T22:26:20Z' },
+    { id: 'x-2.5', status: 'deferred', defer_until: '2026-12-06T23:00:00Z' },
+  ], null, 2);
+  const run = (args, extra = {}) => {
+    writeFileSync(log, '');
+    const res = spawnSync(join(r, 'scripts/beadskit/bdw'), args, {
+      cwd: r, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, BEADS_DIR: '/x/.beads', FAKE_LOG: log, FAKE_DEFERRED: two, ...extra },
+    });
+    return { status: res.status, calls: readFileSync(log, 'utf8').trim().split('\n') };
+  };
+  assert.deepEqual(run(['ready', '--claim', '-l', 'phase:fix', '--json']), { status: 0, calls: [
+    'list --status deferred --defer-before now -n 0 --json',
+    'undefer x-1 x-2.5',
+    'ready --claim -l phase:fix --json',
+  ] });
+  // nichts abgelaufen: kein undefer
+  assert.deepEqual(run(['ready'], { FAKE_DEFERRED: '[]' }).calls, ['list --status deferred --defer-before now -n 0 --json', 'ready']);
+  // undefer scheitert: ready läuft trotzdem
+  assert.deepEqual(run(['ready'], { FAKE_UNDEFER_FAIL: '1' }), { status: 0, calls: [
+    'list --status deferred --defer-before now -n 0 --json', 'undefer x-1 x-2.5', 'ready'] });
+  // andere Befehle und BDW_NO_WAKE: nur der Befehl selbst
+  assert.deepEqual(run(['list', '--status', 'deferred']).calls, ['list --status deferred']);
+  assert.deepEqual(run(['ready'], { BDW_NO_WAKE: '1' }).calls, ['ready']);
+});
+
 test('stop beendet auch Terminal-Worker: SIGTERM, dann das tmux-Fenster; aktive nur mit --force', () => {
   const { root, workers } = testRepo();
   const spawnSleep = () => Number(execFileSync('sh', ['-c', 'sleep 60 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' }).trim());
