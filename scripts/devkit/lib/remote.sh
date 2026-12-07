@@ -111,9 +111,11 @@ dk_remote_upload() {
 #   SSH_PORT=              nur wenn nicht in ~/.ssh/config
 #   DOMAIN=app.example.org
 #   HESTIA_USER=admin      nur auf HestiaCP-Servern
+#   HOSTING=               leer = setup.sh wählt selbst; hestia, webhost oder plain erzwingt den Weg
+#                          (nur bei --install; ältere setup.sh ohne --hosting: leer lassen)
 
 dk_std_deploy() {
-  local conf="$ROOT/deploy/deploy.conf" HOST="" SSH_PORT="" DOMAIN="" HESTIA_USER=""
+  local conf="$ROOT/deploy/deploy.conf" HOST="" SSH_PORT="" DOMAIN="" HESTIA_USER="" HOSTING=""
   local base="/opt/$PROJECT_SLUG" version zip name state tmp rc=0 args mode=update
   [ "${#DK_REST[@]}" -eq 0 ] || die "Unbekanntes Argument für deploy: ${DK_REST[0]}"
   # shellcheck source=/dev/null
@@ -169,6 +171,11 @@ dk_std_deploy() {
   if [ "$mode" = install ]; then
     args="$args --domain $(dk_q "$DOMAIN")"
     [ -z "$HESTIA_USER" ] || args="$args --hestia-user $(dk_q "$HESTIA_USER")"
+    case "$HOSTING" in
+      '') ;;
+      hestia|webhost|plain) args="$args --hosting $HOSTING" ;;
+      *) die "HOSTING='$HOSTING' in deploy/deploy.conf: leer, hestia, webhost oder plain." ;;
+    esac
   fi
 
   if [ "$DK_OPT_DRY_RUN" = 1 ]; then

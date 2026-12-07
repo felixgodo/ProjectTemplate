@@ -88,8 +88,8 @@ dk_std_release() {
   cp "$jar" "$stage/$name/$PROJECT_SLUG.jar"
   cp -R "$web" "$stage/$name/public_html"
   [ ! -d "$files" ] || cp -R "$files"/. "$stage/$name"/
-  # Lokale Zugangsdaten (deploy.conf) gehören nicht ins Paket.
-  rm -f "$stage/$name/deploy.conf" "$stage/$name/deploy.conf.example"
+  # Lokale Zugangsdaten (deploy.conf) und Tests (setup.test.sh) gehören nicht ins Paket.
+  rm -f "$stage/$name/deploy.conf" "$stage/$name/deploy.conf.example" "$stage/$name"/*.test.sh
   [ ! -f "$stage/$name/setup.sh" ] || chmod +x "$stage/$name/setup.sh"
   dk_write_version_file "$stage/$name/VERSION" "$version"
   dk_zip_dir "$stage" "$name" "$zip"

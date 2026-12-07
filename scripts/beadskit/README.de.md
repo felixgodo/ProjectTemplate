@@ -139,7 +139,9 @@ Fernzugang: `scripts/beadskit/leitstand/leitstand-remote` (Login mit Token oder 
 `leitstand-remote password [benutzer]`, zurück auf das Token mit `password --off`; Sperre je IP
 nach 5 Fehlversuchen für 15 min; ist eine Token-Datei angelegt, verlangt auch der lokale Leitstand
 den Login; SSH-Rückkanal, nginx mit HTTPS, Basic-Auth nur mit
-`server-setup --basic-auth`; Hilfe im Kopf des Skripts). Token, Passwort und Basic-Auth liegen in
+`server-setup --basic-auth`; `server-setup` richtet die Domain ab 1.16.0 über `webhost` ein, wenn es
+auf dem Server installiert ist (Vorlage `leitstand`, eine Hestia-Domain wird übernommen), sonst
+über HestiaCP; Hilfe im Kopf des Skripts). Token, Passwort und Basic-Auth liegen in
 `~/.config/beadskit/`, Domain, SSH-Host usw. optional in `~/.config/beadskit/remote.conf`
 (`LEITSTAND_PUBLIC_URL=…`). `install` übernimmt Token und Passwort eines früheren,
 projekteigenen Leitstands (`<git-dir>/<slug>-leitstand-*`) und entfernt dessen launchd-Dienste.

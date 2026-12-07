@@ -32,6 +32,8 @@ jobs:
           done < <(git ls-files)
           shellcheck --version | sed -n 2p
           shellcheck -S warning "${files[@]}"
+      - name: setup.sh-Test (webhost-Attrappe)
+        run: bash deploy/setup.test.sh
 
   beadskit:
     runs-on: ubuntu-latest

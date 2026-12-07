@@ -42,8 +42,8 @@ scripts/devkit/
 | `VERSION_POM_MODE` | `mvn` (versions:set) oder `awk` (POMs direkt umschreiben, ohne Maven-Lauf) |
 | `VERSION_NPM` | Verzeichnisse mit `package.json` / `package-lock.json` |
 | `VERSION_FILES` | einfache `VERSION`-Dateien |
-| `DK_STD_RELEASE=1` | generisches Release; braucht `RELEASE_JAR`, `RELEASE_WEB`, optional `RELEASE_FILES`, `RELEASE_DIR` |
-| `DK_STD_DEPLOY=1` | generisches Deploy; Ziel aus `deploy/deploy.conf` |
+| `DK_STD_RELEASE=1` | generisches Release; braucht `RELEASE_JAR`, `RELEASE_WEB`, optional `RELEASE_FILES`, `RELEASE_DIR` (`*.test.sh` kommen nicht ins Paket) |
+| `DK_STD_DEPLOY=1` | generisches Deploy; Ziel aus `deploy/deploy.conf` (`HOST`, `SSH_PORT`, `DOMAIN`, `HESTIA_USER`, ab 1.3.0 `HOSTING`: leer = `setup.sh` wählt, sonst `hestia`, `webhost` oder `plain`, geht bei `--install` als `--hosting` an `setup.sh`) |
 
 ### Dienste
 

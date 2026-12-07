@@ -46,9 +46,20 @@ cp deploy/deploy.conf.example deploy/deploy.conf     # einmalig: HOST, DOMAIN ei
 ```
 
 Auf dem Server richtet `setup.sh` aus dem Paket alles ein: Systemuser, `/opt/projecttemplate/releases/<version>`,
-`/etc/projecttemplate/projecttemplate.env`, Datenbank, systemd-Dienst und nginx (mit HestiaCP als Template der
-Domain). Ein Update tauscht nur Jar und Oberfläche; schlägt der Health-Check fehl, wird zurückgestellt.
+`/etc/projecttemplate/projecttemplate.env`, Datenbank, systemd-Dienst und nginx. Ein Update tauscht nur Jar und
+Oberfläche; schlägt der Health-Check fehl, wird zurückgestellt.
 Auf dem Server selbst: `projecttemplate status | logs | restart | rollback`.
+
+Webserver (`HOSTING` in `deploy/deploy.conf`, leer = automatisch; gemerkt in `/etc/projecttemplate/install.conf`):
+
+- **webhost** (Standard für neue Installationen, wenn `webhost` auf dem Server liegt): Domain mit Vorlage
+  `deploy/conf/webhost/projecttemplate.conf`, Let's Encrypt über `webhost ssl`, Datenbank über `webhost db add`.
+- **hestia**: mit `HESTIA_USER` oder bei bestehenden Hestia-Installationen; Web-Domain vorher in HestiaCP anlegen.
+- **plain**: eigene nginx-Site ohne TLS.
+
+Eine bestehende Hestia-Installation zieht erst um, wenn man es auslöst: auf dem Server
+`projecttemplate migrate-webhost` (Rückweg `projecttemplate migrate-hestia`). Ablauf und Phasen:
+[docs/dockpanel-migration.md](docs/dockpanel-migration.md). Test für `setup.sh`: `deploy/setup.test.sh`.
 
 ## dev.sh
 

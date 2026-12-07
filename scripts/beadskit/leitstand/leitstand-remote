@@ -12,6 +12,7 @@
 #   leitstand-remote status          Dienste, lokaler Leitstand, Tunnel-Ende auf dem Server
 #   leitstand-remote logs            letzte Zeilen der Dienst-Logs
 #   leitstand-remote server-setup [--basic-auth]   nginx-Vorlage, Domain + Let's Encrypt auf dem Server
+#                                    (über webhost, falls installiert, sonst HestiaCP)
 #   leitstand-remote basic-auth      Basic-Auth-Zugang anzeigen
 #
 # install: Leitstand (server), Rückkanal zum Server (tunnel), auf dem Mac caffeinate (awake).
@@ -22,7 +23,7 @@
 #
 # Einstellungen per Umgebung (Standard in Klammern): LEITSTAND_SSH_HOST (server),
 # LEITSTAND_PUBLIC_URL (https://leitstand.felix-go.de), LEITSTAND_REMOTE_PORT (13738),
-# PORT (3738), LEITSTAND_HESTIA_USER (felixoben).
+# PORT (3738), LEITSTAND_HESTIA_USER (felixoben; mit webhost nur für die Übernahme aus HestiaCP).
 #
 # Die Einstellungen lassen sich auch dauerhaft in ~/.config/beadskit/remote.conf setzen (Shell-
 # Zuweisungen wie LEITSTAND_PUBLIC_URL=…); die Umgebung hat Vorrang.
@@ -378,7 +379,8 @@ cmd_basic_auth() {
   cat "$AUTH_FILE"; echo
 }
 
-# Richtet den Server ein: Hestia-Proxy-Vorlage, Rate-Limit, Basic-Auth, Domain mit Let's Encrypt.
+# Richtet den Server ein: Rate-Limit, Basic-Auth, Proxy-Vorlage, Domain mit Let's Encrypt. Mit webhost
+# auf dem Server (webhost template put/add/ssl, eine Hestia-Domain wird übernommen), sonst über HestiaCP.
 # Nur mit Freigabe ausführen; ändert nginx auf dem Produktivserver.
 cmd_server_setup() {
   dry=0 basic=0
@@ -409,7 +411,7 @@ cmd_server_setup() {
   run <<REMOTE
 set -euo pipefail
 DOMAIN=\$1 HUSER=\$2 RPORT=\$3
-export PATH=\$PATH:/usr/local/hestia/bin
+export PATH=\$PATH:/usr/local/sbin:/usr/local/hestia/bin
 TPL=/usr/local/hestia/data/templates/web/nginx
 
 if [ '$basic' = 1 ]; then
@@ -426,6 +428,76 @@ limit_req_zone \$binary_remote_addr zone=leitstand:10m rate=5r/s;
 # Login-Versuche: 6 je Minute und IP (dahinter sperrt der Leitstand nach 5 Fehlversuchen)
 limit_req_zone \$binary_remote_addr zone=leitstand_login:10m rate=6r/m;
 EOF
+
+# Mit webhost (Umzug HestiaCP -> DockPanel, ProjectTemplate docs/dockpanel-migration.md): eigene
+# Vorlage, Domain anlegen bzw. aus HestiaCP übernehmen, Let's Encrypt über webhost ssl.
+if command -v webhost >/dev/null 2>&1; then
+  webhost template put leitstand - <<'EOF'
+# Leitstand (beadskit leitstand-remote): Rate-Limit (Basic-Auth nur mit --basic-auth),
+# Proxy in den SSH-Rückkanal 127.0.0.1:%port% zum Leitrechner. Der Leitstand verlangt dahinter ein
+# Login (Token oder Benutzer/Passwort) und sperrt IPs nach Fehlversuchen (X-Real-IP).
+server {
+	%listen_ssl%
+	server_name %server_names%;
+	error_log   /var/log/nginx/%domain%.error.log error;
+	access_log  /var/log/nginx/%domain%.log combined;
+
+	ssl_certificate     %cert%;
+	ssl_certificate_key %key%;
+
+	location ~ /\.(?!well-known\/) { deny all; return 404; }
+
+	location = /login {
+		$auth_lines
+		limit_req            zone=leitstand_login burst=5 nodelay;
+		limit_req_status     429;
+		client_max_body_size 8k;
+		proxy_pass http://127.0.0.1:%port%;
+		proxy_http_version 1.1;
+		proxy_set_header Host %domain%;
+		proxy_set_header X-Real-IP \$remote_addr;
+		proxy_set_header X-Forwarded-Proto https;
+		proxy_set_header Authorization "";
+		proxy_redirect off;
+		add_header X-Robots-Tag "noindex, nofollow" always;
+	}
+
+	location / {
+		$auth_lines
+		limit_req            zone=leitstand burst=40 nodelay;
+		limit_req_status     429;
+		client_max_body_size 128k;
+
+		proxy_pass http://127.0.0.1:%port%;
+		proxy_http_version 1.1;
+		# Fester Host: der Leitstand akzeptiert nur seinen eigenen
+		proxy_set_header Host %domain%;
+		proxy_set_header X-Real-IP \$remote_addr;
+		proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+		proxy_set_header X-Forwarded-Proto https;
+		proxy_set_header Authorization "";
+		proxy_read_timeout 150s;
+		proxy_redirect off;
+		add_header X-Robots-Tag "noindex, nofollow" always;
+	}
+
+	%snippets_ssl%
+}
+EOF
+  # </dev/null: das Skript kommt über stdin (bash -s), kein Aufruf darf davon lesen
+  if webhost show "\$DOMAIN" </dev/null >/dev/null 2>&1; then
+    webhost set "\$DOMAIN" TEMPLATE=leitstand "PORT=\$RPORT" </dev/null
+  elif [ -x /usr/local/hestia/bin/v-list-web-domain ] && v-list-web-domain "\$HUSER" "\$DOMAIN" </dev/null >/dev/null 2>&1; then
+    # Noch eine Hestia-Domain: übernehmen (Zertifikat, Aliase) und Hestias vhost beiseitelegen
+    webhost import-hestia "\$HUSER" "\$DOMAIN" --template leitstand --port "\$RPORT" </dev/null
+    webhost activate "\$DOMAIN" </dev/null
+  else
+    webhost add "\$DOMAIN" --template leitstand --port "\$RPORT" </dev/null
+  fi
+  webhost ssl "\$DOMAIN" </dev/null || echo "! Let's Encrypt für \$DOMAIN fehlgeschlagen (DNS?), später: webhost ssl \$DOMAIN" >&2
+  echo "Server eingerichtet (webhost): https://\$DOMAIN -> 127.0.0.1:\$RPORT"
+  exit 0
+fi
 
 cat > \$TPL/leitstand.tpl <<'EOF'
 # Leitstand: nur HTTPS (Weiterleitung), siehe leitstand.stpl

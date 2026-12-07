@@ -9,3 +9,7 @@ SSH_PORT=
 DOMAIN=app.example.org
 # Nur auf HestiaCP-Servern: Benutzer, dem die Web-Domain gehört
 HESTIA_USER=
+# Webserver-Weg: leer = automatisch (webhost, wenn auf dem Server installiert, sonst HestiaCP bzw.
+# eigene nginx-Site), oder hestia, webhost, plain. Umstellen einer bestehenden Hestia-Installation:
+# auf dem Server `projecttemplate migrate-webhost` (docs/dockpanel-migration.md).
+HOSTING=

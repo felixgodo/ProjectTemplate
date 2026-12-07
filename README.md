@@ -156,7 +156,9 @@ Setup: [scripts/remote/README.md](scripts/remote/README.md).
 | `./dev.sh self-update [--check]` | Pull the devkit from this template |
 
 Projects add their own commands – `./dev.sh help` shows them. Release and deploy in detail:
-[README.project.md](README.project.md).
+[README.project.md](README.project.md). Web server on the target: `webhost` (if installed),
+otherwise HestiaCP or a plain nginx site; moving from HestiaCP to DockPanel:
+[docs/dockpanel-migration.md](docs/dockpanel-migration.md) (German).
 
 </details>
 
@@ -197,7 +199,7 @@ pom.xml                                       parent: version, Node version, plu
 backend/                                      Spring Boot – /api/ping, /api/version, example /api/notes
 frontend/                                     React + Vite, proxy /api → backend
 docker-compose.yml                            MariaDB for development
-deploy/                                       setup.sh and templates for the release package
+deploy/                                       setup.sh (test: setup.test.sh) and templates (hestia/, webhost/) for the release package
 scripts/beadskit/                             parallel Claude workers + Leitstand (optional per project)
 scripts/remote/                               second machine (Linux box): setup, pc command
 new-project.sh · devkit-sync.sh · beadskit-sync.sh · leitstand.sh   template only

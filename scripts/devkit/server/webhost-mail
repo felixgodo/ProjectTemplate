@@ -1,0 +1,673 @@
+#!/usr/bin/env bash
+# webhost-mail – Postfächer über die DockPanel-API (Mail-Teil von webhost).
+#
+# Aufruf über `webhost mail <befehl> …` oder direkt:
+#
+#   webhost-mail domain-add <domain>                  Mail-Domain anlegen (vorhanden = ok)
+#   webhost-mail exists <email>                       Exit 0 = Postfach vorhanden, 2 = fehlt
+#   webhost-mail add <email> [--password-stdin]       Postfach anlegen; ohne --password-stdin wird ein
+#                                                     Zufallspasswort erzeugt und auf stdout ausgegeben
+#   webhost-mail passwd <email> --password-stdin      Passwort setzen
+#   webhost-mail suspend|unsuspend <email>            Postfach sperren / entsperren
+#   webhost-mail rm <email>                           Postfach löschen (fehlt = ok)
+#   webhost-mail dkim <domain>                        DNS-Einträge (DKIM/SPF/DMARC/MX) als TYP<TAB>NAME<TAB>INHALT
+#   webhost-mail import-hestia <hestia-user> [<domain>…] [--dry-run] [--sync-only]
+#                                                     Mail-Domains, Postfächer (mit alten Hashes), Aliase,
+#                                                     Weiterleitungen und Maildirs aus Hestia übernehmen
+#
+# Exit-Codes: 0 ok, 1 Fehler, 2 fehlt (exists), 3 Benutzung/ungültige Eingabe.
+#
+# Konfiguration: ${WEBHOST_ROOT}/etc/webhost/webhost.conf (DOCKPANEL_URL, DOCKPANEL_TOKEN_FILE,
+# DOCKPANEL_INSECURE). Die Datei wird gelesen, nicht ausgeführt. Gesetzte Umgebungsvariablen gehen vor.
+#
+# Sicherheit: Der API-Key geht nur per stdin an curl (--config -), nie in argv. Passwörter kommen
+# über stdin, stehen nur in einer 0600-Datei im privaten Temp-Verzeichnis (Request-Body) und werden
+# nie geloggt. Hestia-Hashes gehen per stdin an psql (\set + :'var'), nie in argv und nie verkettet ins SQL.
+#
+# Getestet mit /bin/bash 3.2 (macOS) und bash 5 (Debian 12): kein mapfile, keine assoziativen Arrays.
+#
+# DockPanel-Fakten (Quelltext v2.243.0, panel/backend/src/routes/mail.rs):
+#   - Fehlerantworten sind {"error": "..."}. 409 heißt nicht immer „vorhanden“: create_account und
+#     create_alias legen die Zeile an und antworten 409, wenn danach sync_mail_config scheitert
+#     (Mail-Domain ohne server_id). Deshalb wird der Fehlertext geprüft („already exists“).
+#   - PUT …/accounts/<id> löst sync_mail_config immer aus, auch mit {}.
+#   - forward_to nimmt genau eine Adresse und ersetzt die Zustellung ins Postfach (virtual_alias_maps).
+#     Mehrere Ziele oder „Kopie behalten“ werden deshalb als Alias <konto> → <konto>,<ziel>… angelegt.
+#   - Kein X-Server-Id-Header: ServerScope prüft ihn nur gegen JWTs, mit dp_-Key gäbe es 401.
+
+set -euo pipefail
+umask 077
+export LC_ALL=C
+
+ROOT="${WEBHOST_ROOT:-}"
+CONF_FILE="$ROOT/etc/webhost/webhost.conf"
+HESTIA_HOME="$ROOT/home"
+HESTIA_USERS="$ROOT/usr/local/hestia/data/users"
+VMAIL_DIR="$ROOT/var/vmail"
+PG_CONTAINER="dockpanel-postgres"
+VMAIL_OWNER="5000:5000"
+
+# ── Hilfsfunktionen ──────────────────────────────────────────────────────
+
+info() { printf '%s\n' "$*" >&2; }
+warn() { printf 'webhost-mail: WARNUNG: %s\n' "$*" >&2; }
+die() { printf 'webhost-mail: %s\n' "$*" >&2; exit 1; }
+usage_die() { printf 'webhost-mail: %s\n' "$*" >&2; exit 3; }
+
+usage() {
+  sed -n '4,18p' "$0" | sed 's/^# \{0,1\}//' >&2
+  exit 3
+}
+
+need() { # befehl [paket]
+  command -v "$1" >/dev/null 2>&1 || die "$1 fehlt (apt install ${2:-$1})"
+}
+
+TMP=""
+cleanup() { if [ -n "$TMP" ]; then rm -rf "$TMP"; fi; }
+trap cleanup EXIT
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/webhost-mail.XXXXXX")
+
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+RE_LABEL='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+RE_DOMAIN="^${RE_LABEL}(\\.${RE_LABEL})+\$"
+RE_LOCAL='^[a-z0-9._+-]+$'
+RE_ID='^[A-Za-z0-9-]+$'
+RE_HUSER='^[a-z0-9_][a-z0-9_.-]*$'
+
+valid_domain() {
+  [ ${#1} -le 253 ] && [[ $1 =~ $RE_DOMAIN ]]
+}
+
+valid_local() { # lokaler Teil: Zeichensatz wie DockPanel, nicht nur Punkte
+  [ -n "$1" ] && [ ${#1} -le 64 ] && [[ $1 =~ $RE_LOCAL ]] && [ -n "${1//./}" ]
+}
+
+valid_email() {
+  local e=$1
+  case $e in *@*@*|@*|*@) return 1 ;; *@*) ;; *) return 1 ;; esac
+  [ ${#e} -le 255 ] && valid_local "${e%@*}" && valid_domain "${e#*@}"
+}
+
+# Normalisiert und prüft eine E-Mail-Adresse (Ausgabe: kleingeschrieben), sonst Exit 3.
+parse_email() {
+  local e
+  e=$(lower "$1")
+  valid_email "$e" || usage_die "ungültige E-Mail-Adresse: $1"
+  printf '%s' "$e"
+}
+
+parse_domain() {
+  local d
+  d=$(lower "$1")
+  valid_domain "$d" || usage_die "ungültige Domain: $1"
+  printf '%s' "$d"
+}
+
+# Hestia-/Dovecot-Hash: {SCHEMA}rest, nur druckbares ASCII ohne Leerzeichen, ohne ':' (Feldtrenner
+# in /etc/dovecot/users), ohne ' und \ (psql-\set-Quoting), höchstens 255 Zeichen (VARCHAR(255)).
+valid_hash() {
+  local h=$1 re='^\{[A-Z0-9.-]+\}[!-~]+$'
+  [ ${#h} -le 255 ] || return 1
+  [[ $h =~ $re ]] || return 1
+  case $h in *:*|*\'*|*\\*) return 1 ;; esac
+  return 0
+}
+
+gen_password() { # 24 Zeichen [A-Za-z0-9xy], 144 Bit
+  head -c 18 /dev/urandom | base64 | tr -d '\n' | tr '+/' 'xy'
+}
+
+PW=""
+read_password() { # liest das Passwort aus stdin nach PW
+  PW=""
+  IFS= read -r PW || [ -n "$PW" ] || die "kein Passwort auf stdin"
+  PW=${PW%$'\r'}
+  [ ${#PW} -ge 8 ] || die "Passwort zu kurz (mindestens 8 Zeichen, DockPanel-Vorgabe)"
+}
+
+# ── Konfiguration ────────────────────────────────────────────────────────
+
+conf_get() { # KEY → Wert aus webhost.conf, ohne die Datei auszuführen
+  local key=$1 line val
+  [ -f "$CONF_FILE" ] || return 0
+  line=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$CONF_FILE" | tail -n 1) || return 0
+  val=${line#*=}
+  val=${val%$'\r'}
+  case $val in
+    \"*\") val=${val#\"}; val=${val%\"} ;;
+    \'*\') val=${val#\'}; val=${val%\'} ;;
+  esac
+  printf '%s' "$val"
+}
+
+TOKEN=""
+CONFIG_LOADED=0
+load_api() {
+  [ "$CONFIG_LOADED" = 1 ] && return 0
+  need curl
+  DOCKPANEL_URL=${DOCKPANEL_URL:-$(conf_get DOCKPANEL_URL)}
+  DOCKPANEL_URL=${DOCKPANEL_URL:-https://127.0.0.1:8444}
+  DOCKPANEL_URL=${DOCKPANEL_URL%/}
+  DOCKPANEL_TOKEN_FILE=${DOCKPANEL_TOKEN_FILE:-$(conf_get DOCKPANEL_TOKEN_FILE)}
+  DOCKPANEL_TOKEN_FILE=${DOCKPANEL_TOKEN_FILE:-$ROOT/etc/webhost/dockpanel.token}
+  DOCKPANEL_INSECURE=${DOCKPANEL_INSECURE:-$(conf_get DOCKPANEL_INSECURE)}
+  case $DOCKPANEL_URL in https://*|http://127.0.0.1*|http://localhost*) ;;
+    *) die "DOCKPANEL_URL muss https sein (oder http auf localhost): $DOCKPANEL_URL" ;;
+  esac
+  [ -r "$DOCKPANEL_TOKEN_FILE" ] || die "API-Key-Datei fehlt oder nicht lesbar: $DOCKPANEL_TOKEN_FILE"
+  if [ -n "$(find "$DOCKPANEL_TOKEN_FILE" -prune \( -perm -040 -o -perm -004 \) 2>/dev/null)" ]; then
+    warn "$DOCKPANEL_TOKEN_FILE ist für Gruppe/andere lesbar (chmod 600)"
+  fi
+  TOKEN=""
+  IFS= read -r TOKEN < "$DOCKPANEL_TOKEN_FILE" || [ -n "$TOKEN" ] || die "API-Key-Datei ist leer"
+  TOKEN=${TOKEN%$'\r'}
+  # Zeichensatz prüfen: der Key landet in einer curl-Config-Zeile in Anführungszeichen.
+  [[ $TOKEN =~ ^dp_[A-Za-z0-9_-]+$ ]] || die "API-Key in $DOCKPANEL_TOKEN_FILE hat nicht die Form dp_…"
+  CONFIG_LOADED=1
+}
+
+# ── DockPanel-API ────────────────────────────────────────────────────────
+
+API_STATUS=""
+API_RESP="$TMP/resp.json"
+
+# api METHODE PFAD [JSON-BODY] → API_STATUS, Antwort in $API_RESP
+api() {
+  local method=$1 path=$2 status
+  local args=(-sS -o "$API_RESP" -w '%{http_code}' --max-time 300 -X "$method"
+    -H 'Accept: application/json')
+  if [ "${DOCKPANEL_INSECURE:-}" = 1 ]; then args+=(-k); fi
+  if [ $# -ge 3 ]; then
+    printf '%s' "$3" > "$TMP/body.json"
+    args+=(-H 'Content-Type: application/json' --data-binary "@$TMP/body.json")
+  fi
+  : > "$API_RESP"
+  # Der Key geht als Config-Zeile über stdin (printf ist ein Builtin, taucht also in keiner argv auf).
+  if ! status=$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" \
+      | curl "${args[@]}" --config - "$DOCKPANEL_URL$path"); then
+    rm -f "$TMP/body.json"
+    die "DockPanel nicht erreichbar: $method $path"
+  fi
+  rm -f "$TMP/body.json"
+  API_STATUS=$status
+}
+
+api_error() { # Fehlertext aus der letzten Antwort
+  jq -r '.error // empty' "$API_RESP" 2>/dev/null || true
+}
+
+api_fail() { # Meldung + Exit 1
+  local msg
+  msg=$(api_error)
+  die "DockPanel: $1 → HTTP $API_STATUS${msg:+: $msg}"
+}
+
+api_2xx() { case $API_STATUS in 2??) return 0 ;; *) return 1 ;; esac; }
+
+# 409 mit „already exists“ = Objekt vorhanden. 409 aus sync_mail_config (Domain ohne Server) ist ein Fehler.
+api_exists() {
+  [ "$API_STATUS" = 409 ] || return 1
+  case $(api_error) in *"already exists"*) return 0 ;; *) return 1 ;; esac
+}
+
+check_id() { [[ $1 =~ $RE_ID ]] || die "unerwartete ID aus DockPanel: $1"; }
+
+# domain_id <domain> → ID oder leer
+domain_id() {
+  local id
+  api GET /api/mail/domains
+  [ "$API_STATUS" = 200 ] || api_fail "Mail-Domains lesen"
+  id=$(jq -r --arg d "$1" '.[] | select(.domain == $d) | .id' "$API_RESP" | head -n 1)
+  if [ -n "$id" ]; then check_id "$id"; fi
+  printf '%s' "$id"
+}
+
+# account_id <domain-id> <email> → ID oder leer
+account_id() {
+  local id
+  api GET "/api/mail/domains/$1/accounts"
+  [ "$API_STATUS" = 200 ] || api_fail "Postfächer lesen"
+  id=$(jq -r --arg e "$2" '.[] | select(.email == $e) | .id' "$API_RESP" | head -n 1)
+  if [ -n "$id" ]; then check_id "$id"; fi
+  printf '%s' "$id"
+}
+
+# need_domain <domain> → ID, sonst Exit 1
+need_domain() {
+  local id
+  id=$(domain_id "$1")
+  [ -n "$id" ] || die "Mail-Domain $1 fehlt in DockPanel (webhost mail domain-add $1)"
+  printf '%s' "$id"
+}
+
+# ensure_domain <domain> → ID (legt an, falls nötig)
+ensure_domain() {
+  local d=$1 id body
+  id=$(domain_id "$d")
+  if [ -n "$id" ]; then printf '%s' "$id"; return 0; fi
+  body=$(jq -cn --arg d "$d" '{domain: $d}')
+  api POST /api/mail/domains "$body"
+  if api_2xx; then
+    id=$(jq -r '.id // empty' "$API_RESP")
+    info "Mail-Domain $d angelegt"
+  elif api_exists; then
+    id=$(domain_id "$d")
+  else
+    api_fail "Mail-Domain $d anlegen"
+  fi
+  [ -n "$id" ] || die "Mail-Domain $d: keine ID erhalten"
+  check_id "$id"
+  printf '%s' "$id"
+}
+
+# put_account <domain-id> <account-id> <json>
+put_account() {
+  api PUT "/api/mail/domains/$1/accounts/$2" "$3"
+  api_2xx || api_fail "Postfach ändern"
+}
+
+# ── Einzelbefehle ────────────────────────────────────────────────────────
+
+cmd_domain_add() {
+  [ $# -eq 1 ] || usage
+  local d
+  d=$(parse_domain "$1")
+  need jq; load_api
+  ensure_domain "$d" >/dev/null
+}
+
+cmd_exists() {
+  [ $# -eq 1 ] || usage
+  local e did aid
+  e=$(parse_email "$1")
+  need jq; load_api
+  did=$(domain_id "${e#*@}")
+  [ -n "$did" ] || exit 2
+  aid=$(account_id "$did" "$e")
+  [ -n "$aid" ] || exit 2
+  exit 0
+}
+
+cmd_add() {
+  local e="" from_stdin=0 a did body
+  for a in "$@"; do
+    case $a in
+      --password-stdin) from_stdin=1 ;;
+      -*) usage ;;
+      *) [ -z "$e" ] || usage; e=$a ;;
+    esac
+  done
+  [ -n "$e" ] || usage
+  e=$(parse_email "$e")
+  need jq; load_api
+  if [ "$from_stdin" = 1 ]; then read_password; else PW=$(gen_password); fi
+  did=$(need_domain "${e#*@}")
+  # Passwort über stdin an jq, nicht als --arg (argv).
+  body=$(printf '%s' "$PW" | jq -cRs --arg e "$e" '{email: $e, password: .}')
+  api POST "/api/mail/domains/$did/accounts" "$body"
+  body=""
+  if api_2xx; then
+    info "Postfach $e angelegt"
+    if [ "$from_stdin" = 0 ]; then printf '%s\n' "$PW"; fi
+  elif api_exists; then
+    die "Postfach $e existiert bereits (Passwort ändern: webhost mail passwd $e --password-stdin)"
+  else
+    api_fail "Postfach $e anlegen"
+  fi
+}
+
+# with_account <email> → setzt DID/AID, Exit 1 wenn das Postfach fehlt
+DID=""; AID=""
+with_account() {
+  DID=$(need_domain "${1#*@}")
+  AID=$(account_id "$DID" "$1")
+  [ -n "$AID" ] || die "Postfach $1 fehlt"
+}
+
+cmd_passwd() {
+  local e="" from_stdin=0 a body
+  for a in "$@"; do
+    case $a in
+      --password-stdin) from_stdin=1 ;;
+      -*) usage ;;
+      *) [ -z "$e" ] || usage; e=$a ;;
+    esac
+  done
+  [ -n "$e" ] && [ "$from_stdin" = 1 ] || usage
+  e=$(parse_email "$e")
+  need jq; load_api
+  read_password
+  with_account "$e"
+  body=$(printf '%s' "$PW" | jq -cRs '{password: .}')
+  put_account "$DID" "$AID" "$body"
+  body=""
+  info "Passwort für $e gesetzt"
+}
+
+cmd_suspend() { # suspend|unsuspend <email>
+  local mode=$1 e
+  shift
+  [ $# -eq 1 ] || usage
+  e=$(parse_email "$1")
+  need jq; load_api
+  with_account "$e"
+  if [ "$mode" = suspend ]; then
+    put_account "$DID" "$AID" '{"enabled":false}'
+    info "Postfach $e gesperrt"
+  else
+    put_account "$DID" "$AID" '{"enabled":true}'
+    info "Postfach $e entsperrt"
+  fi
+}
+
+cmd_rm() {
+  [ $# -eq 1 ] || usage
+  local e did aid
+  e=$(parse_email "$1")
+  need jq; load_api
+  did=$(domain_id "${e#*@}")
+  if [ -n "$did" ]; then aid=$(account_id "$did" "$e"); else aid=""; fi
+  if [ -z "$aid" ]; then info "Postfach $e nicht vorhanden"; return 0; fi
+  api DELETE "/api/mail/domains/$did/accounts/$aid"
+  api_2xx || [ "$API_STATUS" = 404 ] || api_fail "Postfach $e löschen"
+  info "Postfach $e gelöscht (Maildir unter /var/vmail bleibt liegen)"
+}
+
+cmd_dkim() {
+  [ $# -eq 1 ] || usage
+  local d did
+  d=$(parse_domain "$1")
+  need jq; load_api
+  did=$(need_domain "$d")
+  api GET "/api/mail/domains/$did/dns"
+  [ "$API_STATUS" = 200 ] || api_fail "DNS-Einträge für $d lesen"
+  jq -r '.records[] | [.type, .name, .content] | @tsv' "$API_RESP"
+}
+
+# ── import-hestia ────────────────────────────────────────────────────────
+
+# kv <zeile> <KEY> → Wert aus einer Hestia-Zeile KEY='wert' KEY2='…' (ohne eval)
+kv() {
+  printf ' %s\n' "$1" | sed -n "s/.* $2='\\([^']*\\)'.*/\\1/p" | head -n 1
+}
+
+# hestia_line <datei> <SCHLÜSSEL> <wert> → erste Zeile, die mit SCHLÜSSEL='wert' beginnt
+hestia_line() {
+  [ -f "$1" ] || return 0
+  awk -v p="$2='$3'" 'index($0, p) == 1 { print; exit }' "$1"
+}
+
+# Liste der Mail-Domains eines Hestia-Benutzers (Verzeichnisse unter conf/mail)
+hestia_domains() {
+  local dir="$HESTIA_HOME/$1/conf/mail" p
+  [ -d "$dir" ] || return 0
+  for p in "$dir"/*/; do
+    [ -d "$p" ] || continue
+    p=${p%/}
+    printf '%s\n' "${p##*/}"
+  done
+}
+
+# Kontonamen aus passwd (Feld 1)
+hestia_accounts() {
+  local line acc
+  [ -f "$1" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case $line in ''|'#'*) continue ;; esac
+    acc=${line%%:*}
+    printf '%s\n' "$acc"
+  done < "$1"
+}
+
+# Kommaliste normalisieren: kleinschreiben, Leerzeichen raus, leere Elemente weg → eine Adresse je Zeile
+split_list() {
+  printf '%s\n' "$(lower "$1")" | tr -d ' \t' | tr ',' '\n' | sed '/^$/d'
+}
+
+DRY=0
+PLAN() { printf '%s\n' "$*"; }
+
+# sync_maildir <user> <domain> <konto>
+sync_maildir() {
+  local src="$HESTIA_HOME/$1/mail/$2/$3" dst="$VMAIL_DIR/$2/$3"
+  if [ ! -d "$src" ]; then
+    info "  $3@$2: kein Maildir unter $src"
+    return 0
+  fi
+  if [ "$DRY" = 1 ]; then
+    PLAN "  rsync -a $src/ → $dst/ ($(du -sk "$src" | cut -f1) KB), chown -R $VMAIL_OWNER"
+    return 0
+  fi
+  mkdir -p "$dst"
+  rsync -a "$src/" "$dst/" || die "rsync $src → $dst fehlgeschlagen"
+  chown "$VMAIL_OWNER" "$VMAIL_DIR/$2" || die "chown $VMAIL_DIR/$2 fehlgeschlagen"
+  chown -R "$VMAIL_OWNER" "$dst" || die "chown $dst fehlgeschlagen"
+  info "  $3@$2: Maildir kopiert"
+}
+
+# set_hash <email> <hash>: psql über stdin, Werte als psql-Variablen (:'var' quotet psql selbst)
+set_hash() {
+  local out
+  out=$(printf '\\set email '"'"'%s'"'"'\n\\set hash '"'"'%s'"'"'\n%s\n' "$1" "$2" \
+    "UPDATE mail_accounts SET password_hash = :'hash', updated_at = NOW() WHERE email = :'email' RETURNING 1;" \
+    | docker exec -i "$PG_CONTAINER" psql -X -q -A -t -U dockpanel -d dockpanel -v ON_ERROR_STOP=1) \
+    || die "Hash für $1 setzen: psql fehlgeschlagen"
+  out=$(printf '%s' "$out" | tr -d ' \r\n')
+  [ "$out" = 1 ] || die "Hash für $1 setzen: Postfach nicht in mail_accounts (psql: ${out:-leer})"
+}
+
+# ensure_alias <domain-id> <quelle> <ziel>; nutzt die Aliasliste in $TMP/aliases.json
+ensure_alias() {
+  local did=$1 src=$2 dst=$3 have body
+  have=$(jq -r --arg s "$src" --arg t "$dst" \
+    '[.[] | select(.source_email == $s and .destination_email == $t)] | length' "$TMP/aliases.json")
+  if [ "$have" != 0 ]; then return 0; fi
+  if [ "$DRY" = 1 ]; then PLAN "  Alias $src → $dst"; return 0; fi
+  body=$(jq -cn --arg s "$src" --arg t "$dst" '{source_email: $s, destination_email: $t}')
+  api POST "/api/mail/domains/$did/aliases" "$body"
+  if api_2xx; then
+    info "  Alias $src → $dst angelegt"
+  elif api_exists; then
+    :
+  else
+    api_fail "Alias $src → $dst anlegen"
+  fi
+}
+
+# import_domain <user> <domain> <sync_only>
+import_domain() {
+  local u=$1 d=$2 sync_only=$3
+  local passwd="$HESTIA_HOME/$u/conf/mail/$d/passwd"
+  local dconf="$HESTIA_USERS/$u/mail/$d.conf"
+  local acc line pwline hash cline fwd fwd_only alias_list quota susp enabled
+  local did="" aid body e fwd_n fwd_one dst a s n_acc=0
+
+  valid_domain "$d" || { warn "Domain $d ungültig, übersprungen"; return 0; }
+  [ -f "$passwd" ] || { warn "$d: $passwd fehlt, übersprungen"; return 0; }
+  [ -f "$dconf" ] || warn "$d: $dconf fehlt (keine Aliase/Weiterleitungen/Quota/Sperren)"
+
+  if [ "$DRY" = 1 ]; then PLAN "Mail-Domain $d"; else info "Mail-Domain $d"; fi
+
+  if [ "$sync_only" = 0 ]; then
+    line=$(hestia_line "$HESTIA_USERS/$u/mail.conf" DOMAIN "$d")
+    if [ -n "$line" ]; then
+      [ -z "$(kv "$line" CATCHALL)" ] || warn "$d: Catch-all $(kv "$line" CATCHALL) wird nicht übernommen (von Hand prüfen)"
+      [ "$(kv "$line" SUSPENDED)" != yes ] || warn "$d: Domain ist in Hestia gesperrt, wird aktiv angelegt"
+    fi
+    if [ "$DRY" = 1 ]; then
+      PLAN "  Domain anlegen (falls nicht vorhanden)"
+    else
+      did=$(ensure_domain "$d")
+      api GET "/api/mail/domains/$did/accounts"
+      [ "$API_STATUS" = 200 ] || api_fail "Postfächer von $d lesen"
+      cp "$API_RESP" "$TMP/accounts.json"
+    fi
+    if [ "$DRY" = 1 ]; then
+      printf '[]' > "$TMP/aliases.json"
+    else
+      api GET "/api/mail/domains/$did/aliases"
+      [ "$API_STATUS" = 200 ] || api_fail "Aliase von $d lesen"
+      cp "$API_RESP" "$TMP/aliases.json"
+    fi
+  fi
+
+  hestia_accounts "$passwd" > "$TMP/acc.list"
+  while IFS= read -r acc; do
+    acc=$(lower "$acc")
+    if ! valid_local "$acc"; then warn "$d: Konto '$acc' ungültig, übersprungen"; continue; fi
+    e="$acc@$d"
+    n_acc=$((n_acc + 1))
+
+    if [ "$sync_only" = 0 ]; then
+      pwline=$(awk -v p="$acc:" 'index(tolower($0), p) == 1 { print; exit }' "$passwd")
+      hash=${pwline#*:}
+      hash=${hash%%:*}
+      cline=$(hestia_line "$dconf" ACCOUNT "$acc")
+      [ -n "$cline" ] || [ ! -f "$dconf" ] || warn "$e: keine Zeile in $dconf"
+      # Gesperrte Hestia-Konten tragen in passwd z. B. „SUSPENDED“ statt des Hashes; der echte
+      # Hash steht dann noch in MD5='…' der Kontodaten.
+      if ! valid_hash "$hash"; then
+        hash=$(kv "$cline" MD5)
+        valid_hash "$hash" || hash=""
+      fi
+      fwd=$(kv "$cline" FWD)
+      fwd_only=$(kv "$cline" FWD_ONLY)
+      alias_list=$(kv "$cline" ALIAS)
+      quota=$(kv "$cline" QUOTA)
+      susp=$(kv "$cline" SUSPENDED)
+      [ "$(kv "$cline" AUTOREPLY)" != yes ] || warn "$e: Autoreply wird nicht übernommen"
+      enabled=true
+      [ "$susp" != yes ] || enabled=false
+      case $quota in ''|unlimited) quota="" ;;
+        *[!0-9]*) warn "$e: Quota '$quota' unbekannt, Standard von DockPanel"; quota="" ;;
+      esac
+
+      # Weiterleitungen: genau ein Ziel ohne Kopie → forward_to; sonst Alias <konto> → [<konto>,]<ziele>
+      split_list "$fwd" > "$TMP/fwd.list"
+      fwd_n=0; fwd_one=""; dst=""
+      while IFS= read -r a; do
+        if ! valid_email "$a"; then warn "$e: Weiterleitung '$a' ungültig, übersprungen"; continue; fi
+        fwd_n=$((fwd_n + 1)); fwd_one=$a; dst="${dst:+$dst,}$a"
+      done < "$TMP/fwd.list"
+      local fwd_to="" fwd_alias=""
+      if [ "$fwd_n" -eq 1 ] && [ "$fwd_only" = yes ]; then
+        fwd_to=$fwd_one
+      elif [ "$fwd_n" -ge 1 ]; then
+        if [ "$fwd_only" = yes ]; then fwd_alias=$dst; else fwd_alias="$e,$dst"; fi
+      fi
+
+      body=$(jq -cn --argjson en "$enabled" --arg f "$fwd_to" --arg q "$quota" \
+        '{enabled: $en, forward_to: $f} + (if $q == "" then {} else {quota_mb: ($q | tonumber)} end)')
+
+      if [ "$DRY" = 1 ]; then
+        PLAN "  Postfach $e anlegen (falls nicht vorhanden)$([ "$enabled" = false ] && printf ', gesperrt')${quota:+, Quota $quota MB}"
+        if [ -n "$hash" ]; then
+          PLAN "    alten Hash übernehmen (${hash%%\}*}})"
+        else
+          PLAN "    KEIN gültiger Hash – Zufallspasswort, danach webhost mail passwd $e --password-stdin"
+        fi
+        [ -z "$fwd_to" ] || PLAN "    forward_to $fwd_to"
+      else
+        aid=$(jq -r --arg e "$e" '.[] | select(.email == $e) | .id' "$TMP/accounts.json" | head -n 1)
+        if [ -z "$aid" ]; then
+          local cbody
+          cbody=$(gen_password | jq -cRs --arg e "$e" --arg q "$quota" \
+            '{email: $e, password: .} + (if $q == "" then {} else {quota_mb: ($q | tonumber)} end)')
+          api POST "/api/mail/domains/$did/accounts" "$cbody"
+          cbody=""
+          if api_2xx; then
+            aid=$(jq -r '.id // empty' "$API_RESP")
+            info "  Postfach $e angelegt"
+          elif api_exists; then
+            aid=$(account_id "$did" "$e")
+            info "  Postfach $e vorhanden"
+          else
+            api_fail "Postfach $e anlegen"
+          fi
+          [ -n "$aid" ] || die "Postfach $e: keine ID erhalten"
+        else
+          info "  Postfach $e vorhanden"
+        fi
+        check_id "$aid"
+        if [ -n "$hash" ]; then
+          set_hash "$e" "$hash"
+        else
+          warn "$e: kein gültiger Hash in Hestia, Zufallspasswort bleibt (webhost mail passwd $e --password-stdin)"
+        fi
+        # Der PUT übernimmt Sperre/Weiterleitung/Quota und löst sync_mail_config aus, das den
+        # eben gesetzten Hash nach /etc/dovecot/users schreibt.
+        put_account "$did" "$aid" "$body"
+      fi
+
+      split_list "$alias_list" > "$TMP/alias.list"
+      while IFS= read -r a; do
+        case $a in *@*) s=$a ;; *) s="$a@$d" ;; esac
+        if ! valid_email "$s" || [ "${s#*@}" != "$d" ]; then
+          warn "$e: Alias '$a' ungültig oder fremde Domain, übersprungen"; continue
+        fi
+        ensure_alias "$did" "$s" "$e"
+      done < "$TMP/alias.list"
+      [ -z "$fwd_alias" ] || ensure_alias "$did" "$e" "$fwd_alias"
+    fi
+
+    sync_maildir "$u" "$d" "$acc"
+  done < "$TMP/acc.list"
+
+  [ "$n_acc" -gt 0 ] || info "  keine Postfächer"
+}
+
+cmd_import_hestia() {
+  local u="" sync_only=0 a d
+  : > "$TMP/domains.list"
+  for a in "$@"; do
+    case $a in
+      --dry-run) DRY=1 ;;
+      --sync-only) sync_only=1 ;;
+      -*) usage ;;
+      *)
+        if [ -z "$u" ]; then u=$a
+        else parse_domain "$a" >> "$TMP/domains.list"; printf '\n' >> "$TMP/domains.list"
+        fi ;;
+    esac
+  done
+  [ -n "$u" ] || usage
+  [[ $u =~ $RE_HUSER ]] || usage_die "ungültiger Hestia-Benutzer: $u"
+  [ -d "$HESTIA_HOME/$u" ] || die "Hestia-Benutzer $u: $HESTIA_HOME/$u fehlt"
+
+  need jq
+  if [ "$DRY" = 0 ]; then
+    need rsync
+    if [ "$sync_only" = 0 ]; then need docker docker.io; load_api; fi
+  fi
+
+  if [ ! -s "$TMP/domains.list" ]; then hestia_domains "$u" > "$TMP/domains.list"; fi
+  [ -s "$TMP/domains.list" ] || die "keine Mail-Domains unter $HESTIA_HOME/$u/conf/mail"
+  if [ "$DRY" = 1 ]; then PLAN "Probelauf (--dry-run): es wird nichts geändert"; fi
+
+  # Domainliste in eine Datei kopieren: import_domain überschreibt die Hilfsdateien in $TMP.
+  cp "$TMP/domains.list" "$TMP/domains.run"
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    import_domain "$u" "$d" "$sync_only"
+  done < "$TMP/domains.run"
+}
+
+# ── Hauptprogramm ────────────────────────────────────────────────────────
+
+[ $# -ge 1 ] || usage
+cmd=$1
+shift
+case $cmd in
+  domain-add) cmd_domain_add "$@" ;;
+  exists) cmd_exists "$@" ;;
+  add) cmd_add "$@" ;;
+  passwd) cmd_passwd "$@" ;;
+  suspend|unsuspend) cmd_suspend "$cmd" "$@" ;;
+  rm) cmd_rm "$@" ;;
+  dkim) cmd_dkim "$@" ;;
+  import-hestia) cmd_import_hestia "$@" ;;
+  -h|--help|help) usage ;;
+  *) usage_die "unbekannter Befehl: $cmd (webhost-mail --help)" ;;
+esac

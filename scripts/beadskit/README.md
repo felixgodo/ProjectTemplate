@@ -148,7 +148,9 @@ Remote access: `scripts/beadskit/leitstand/leitstand-remote` (login with a token
 `leitstand-remote password [user]`, back to the token with `password --off`; per-IP lockout for
 15 min after 5 failed attempts; once a token file exists, the local Leitstand also requires the
 login; SSH reverse tunnel, nginx with HTTPS, Basic Auth only with
-`server-setup --basic-auth`; help in the script's header). Token, password and Basic Auth live in
+`server-setup --basic-auth`; since 1.16.0 `server-setup` sets the domain up via `webhost` when it
+is installed on the server (template `leitstand`, an existing Hestia domain is taken over),
+otherwise via HestiaCP; help in the script's header). Token, password and Basic Auth live in
 `~/.config/beadskit/`, domain, SSH host etc. optionally in `~/.config/beadskit/remote.conf`
 (`LEITSTAND_PUBLIC_URL=…`). `install` takes over the token and password of an earlier,
 project-specific Leitstand (`<git-dir>/<slug>-leitstand-*`) and removes its launchd services.

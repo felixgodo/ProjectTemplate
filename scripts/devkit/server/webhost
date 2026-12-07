@@ -1,0 +1,1208 @@
+#!/usr/bin/env bash
+# webhost – Web-Domains, Zertifikate, Snippets und Datenbanken auf dem Server verwalten.
+# Ersetzt die Hestia-Befehle (v-*) beim Umzug auf DockPanel, Spezifikation: docs/dockpanel-migration.md.
+#
+# Befehle:
+#   webhost add <domain> --template <name> [--alias <a>]… [--port <n>] [--owner <user>] [--root <dir>]
+#               [--staged] [--no-ssl]
+#   webhost set <domain> <key>=<value>…       TEMPLATE, PORT, OWNER, ALIASES; danach neu erzeugen
+#   webhost ssl <domain>                       certbot certonly --webroot für Domain + Aliase
+#   webhost snippet put <domain> <name> <file|-> [--http]
+#   webhost snippet rm <domain> <name> [--http]
+#   webhost snippet list <domain>
+#   webhost template put <name> <file|->
+#   webhost root|owner|cert <domain>           Webroot / Dateibesitzer / Zertifikatsverzeichnis (stdout)
+#   webhost list                               Domain, Vorlage, Port, Zustand, Zertifikat (Ablauf)
+#   webhost show <domain>                      Zustand, Snippets und erzeugter vhost
+#   webhost render [<domain>…] [--check]       vhosts neu erzeugen; --check: nichts schreiben, Exit 2 bei Abweichung
+#   webhost activate <domain>                  staged → active, Hestias nginx-Dateien der Domain ins Backup
+#   webhost deactivate <domain>                active → staged, Hestias nginx-Dateien zurücklegen
+#   webhost rm <domain> [--keep-files]
+#   webhost import-hestia <hestia-user> <domain> --template <name> [--port <n>] [--dry-run]
+#   webhost db add <name> [--user <user>]      gibt DB_NAME/DB_USER/DB_PASSWORD auf stdout aus
+#   webhost db exists <name>                   Exit 0/2
+#   webhost mail …                             → webhost-mail
+#   webhost doctor                             nginx -t, Zertifikate < 14 Tage, Domains ohne Zertifikat, tote Ports
+#
+# Ausgabe für Skripte (root, cert, owner, db add) auf stdout, alles andere auf stderr.
+# Exit-Codes: 0 ok, 1 Fehler, 2 Abweichung/fehlt (--check, exists, cert), 3 Benutzung.
+#
+# Jede schreibende Aktion: Dateien atomar schreiben (tmp + mv, alter Stand gesichert), nginx -t,
+# bei Fehler alles zurücklegen und mit 1 abbrechen, sonst systemctl reload nginx. Ohne Änderung
+# passiert nichts (idempotent).
+#
+# Umgebung: WEBHOST_ROOT=<dir> legt alle Dateipfade unter <dir> (Tests). Die erzeugten vhosts
+# enthalten immer die Pfade ohne WEBHOST_ROOT. nginx, certbot, systemctl, mysql, rsync, openssl
+# kommen aus PATH.
+
+set -eu -o pipefail
+
+R=${WEBHOST_ROOT:-}
+R=${R%/}
+case "$R" in
+  ''|/*) ;;
+  *) echo "WEBHOST_ROOT muss ein absoluter Pfad sein." >&2; exit 3 ;;
+esac
+
+ETC=/etc/webhost
+LE_LIVE=/etc/letsencrypt/live
+BACKUP_DIR=/var/backups/webhost
+LOCK_FILE=/run/lock/webhost.lock
+BACKUP_KEEP=30
+
+# ---------------------------------------------------------------- Ausgabe
+
+if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RESET=$'\033[0m'; C_RED=$'\033[1;31m'; C_GREEN=$'\033[1;32m'; C_YELLOW=$'\033[1;33m'; C_BLUE=$'\033[1;34m'
+else
+  C_RESET=''; C_RED=''; C_GREEN=''; C_YELLOW=''; C_BLUE=''
+fi
+
+step() { printf '%s==>%s %s\n' "$C_BLUE" "$C_RESET" "$*" >&2; }
+ok()   { printf '%s  ✓%s %s\n' "$C_GREEN" "$C_RESET" "$*" >&2; }
+info() { printf '    %s\n' "$*" >&2; }
+warn() { printf '%s  !%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+fail() { printf '%s  ✗%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
+die()  { fail "$*"; exit 1; }
+usage_die() { fail "$*"; echo "    Hilfe: webhost help" >&2; exit 3; }
+
+usage() {
+  sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//' >&2
+}
+
+# opt_val <option> [<wert>] – bricht ab, wenn der Wert fehlt
+opt_val() {
+  if [ $# -lt 2 ] || [ -z "$2" ]; then usage_die "$1 braucht einen Wert."; fi
+}
+
+# ---------------------------------------------------------------- Prüfungen
+
+valid_domain() {
+  local re='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+  [ ${#1} -le 253 ] && [[ $1 =~ $re ]]
+}
+valid_name() {
+  local re='^[a-z0-9_-]{1,64}$'
+  [[ $1 =~ $re ]]
+}
+valid_user() {
+  local re='^[a-z_][a-z0-9_-]{0,31}$'
+  [[ $1 =~ $re ]]
+}
+valid_port() {
+  local re='^[0-9]{1,5}$'
+  [[ $1 =~ $re ]] && [ $((10#$1)) -ge 1 ] && [ $((10#$1)) -le 65535 ]
+}
+valid_path() {
+  local re='^/[A-Za-z0-9._/-]*$'
+  [[ $1 =~ $re ]] || return 1
+  case "$1/" in *'/../'*|*'/./'*|*'//'*) return 1 ;; esac
+}
+valid_aliases() {
+  local a
+  for a in $1; do valid_domain "$a" || return 1; done
+}
+
+need_domain() {
+  valid_domain "$1" || usage_die "Ungültiger Domainname: '$1' (erlaubt: a-z, 0-9, Punkt, Bindestrich)."
+}
+need_name() {
+  valid_name "$1" || usage_die "Ungültiger Name: '$1' (erlaubt: a-z, 0-9, _ und -)."
+}
+
+# ---------------------------------------------------------------- Schlüssel=Wert-Dateien
+#
+# webhost.conf und domains/<d>.conf werden nicht gesourct, sondern Zeile für Zeile gelesen:
+# Nur bekannte Schlüssel, Werte ohne Shell-Sonderzeichen, danach prüft jeder Schlüssel sein
+# eigenes Muster. Die Dateien gehören root, ein Teil der Werte (Aliase, Snippet-Namen) stammt aber
+# aus Hestia-Daten, die der Hestia-Benutzer im Panel eingeben konnte. Ein source würde aus einer
+# manipulierten Zeile Code machen, der als root läuft.
+
+# unquote <wert> – entfernt '…', "…" oder %q-Backslashes; Exit 1 bei Shell-Sonderzeichen
+unquote() {
+  local v=$1
+  case "$v" in
+    "'"*"'")
+      v=${v#"'"}; v=${v%"'"}
+      case "$v" in *"'"*) return 1 ;; esac ;;
+    '"'*'"')
+      v=${v#'"'}; v=${v%'"'}
+      case "$v" in *[\$\`\\\"]*) return 1 ;; esac ;;
+    *)
+      case "$v" in *[\$\`\'\"\;\&\|\<\>\(\)\{\}\*\?]*) return 1 ;; esac
+      v=${v//\\/} ;;
+  esac
+  printf '%s' "$v"
+}
+
+# read_kv <datei> <präfix> <schlüssel…> – setzt <präfix><schlüssel> für jeden bekannten Schlüssel
+read_kv() {
+  local file=$1 prefix=$2 line key val k
+  shift 2
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line#export }
+    case "$line" in ''|'#'*) continue ;; esac
+    key=${line%%=*}
+    [ "$key" != "$line" ] || continue
+    for k in "$@"; do
+      [ "$k" = "$key" ] || continue
+      val=$(unquote "${line#*=}") || die "$file: Wert von $key enthält unzulässige Zeichen."
+      printf -v "$prefix$key" '%s' "$val"
+    done
+  done <"$file"
+}
+
+# ---------------------------------------------------------------- Konfiguration
+
+LISTEN_IP=''
+LISTEN_IP6=''
+WEB_BASE=/srv/www
+ACME_ROOT=/var/www/acme
+ACME_EMAIL=''
+NGINX_CONF_DIR=/etc/nginx/conf.d
+PHP_SOCKET=/run/php/php-fpm.sock
+HESTIA_NGINX_DIR=/etc/nginx/conf.d/domains
+HESTIA_DIR=/usr/local/hestia
+# rsa wie bisher unter Hestia: Java-Dienste (spot-WebSocket auf 8887) können kein ECDSA
+CERT_KEY_TYPE=rsa
+
+load_config() {
+  local f="$R$ETC/webhost.conf" re
+  if [ -f "$f" ]; then
+    read_kv "$f" '' LISTEN_IP LISTEN_IP6 WEB_BASE ACME_ROOT ACME_EMAIL NGINX_CONF_DIR PHP_SOCKET \
+      HESTIA_NGINX_DIR HESTIA_DIR CERT_KEY_TYPE
+  fi
+  re='^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
+  [ -z "$LISTEN_IP" ] || [[ $LISTEN_IP =~ $re ]] || die "webhost.conf: LISTEN_IP '$LISTEN_IP' ist keine IPv4-Adresse."
+  re='^[0-9a-f:]+$'
+  case "$LISTEN_IP6" in
+    ''|none) ;;
+    *) [[ $LISTEN_IP6 =~ $re ]] || die "webhost.conf: LISTEN_IP6 '$LISTEN_IP6' ist keine IPv6-Adresse (oder 'none')." ;;
+  esac
+  local k
+  for k in WEB_BASE ACME_ROOT NGINX_CONF_DIR PHP_SOCKET HESTIA_NGINX_DIR HESTIA_DIR; do
+    valid_path "${!k}" || die "webhost.conf: $k '${!k}' ist kein gültiger absoluter Pfad."
+  done
+  case "$CERT_KEY_TYPE" in
+    rsa|ecdsa) ;;
+    *) die "webhost.conf: CERT_KEY_TYPE '$CERT_KEY_TYPE' muss rsa oder ecdsa sein." ;;
+  esac
+  re='^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$'
+  [ -z "$ACME_EMAIL" ] || [[ $ACME_EMAIL =~ $re ]] || die "webhost.conf: ACME_EMAIL '$ACME_EMAIL' ist ungültig."
+}
+
+# ---------------------------------------------------------------- Zustand je Domain
+
+state_file() { printf '%s' "$R$ETC/domains/$1.conf"; }
+vhost_file() { printf '%s' "$R$NGINX_CONF_DIR/wh-$1.conf"; }
+
+domain_exists() { [ -f "$(state_file "$1")" ]; }
+
+need_existing() {
+  need_domain "$1"
+  domain_exists "$1" || die "Domain $1 ist nicht angelegt (webhost add bzw. import-hestia)."
+}
+
+# state_load <domain> – setzt S_TEMPLATE S_ALIASES S_PORT S_OWNER S_ROOT S_STATE S_CERT
+state_load() {
+  local d=$1 f
+  f=$(state_file "$d")
+  [ -f "$f" ] || die "Domain $d ist nicht angelegt."
+  S_TEMPLATE=''; S_ALIASES=''; S_PORT=''; S_OWNER=''; S_ROOT=''; S_STATE=''; S_CERT=''
+  read_kv "$f" S_ TEMPLATE ALIASES PORT OWNER ROOT STATE CERT
+  valid_name "$S_TEMPLATE"              || die "$f: TEMPLATE '$S_TEMPLATE' ist ungültig."
+  valid_aliases "$S_ALIASES"            || die "$f: ALIASES '$S_ALIASES' ist ungültig."
+  [ -z "$S_PORT" ] || valid_port "$S_PORT" || die "$f: PORT '$S_PORT' ist ungültig."
+  valid_user "$S_OWNER"                 || die "$f: OWNER '$S_OWNER' ist ungültig."
+  valid_path "$S_ROOT"                  || die "$f: ROOT '$S_ROOT' ist ungültig."
+  case "$S_STATE" in staged|active) ;; *) die "$f: STATE '$S_STATE' ist ungültig." ;; esac
+  case "$S_CERT" in letsencrypt|imported|none) ;; *) die "$f: CERT '$S_CERT' ist ungültig." ;; esac
+}
+
+# state_text <domain> – Inhalt von domains/<domain>.conf aus den S_-Variablen
+state_text() {
+  printf '# webhost: Zustand von %s. Nicht von Hand ändern, sondern mit webhost set.\n' "$1"
+  printf 'TEMPLATE=%q\n' "$S_TEMPLATE"
+  printf 'ALIASES=%q\n' "$S_ALIASES"
+  printf 'PORT=%q\n' "$S_PORT"
+  printf 'OWNER=%q\n' "$S_OWNER"
+  printf 'ROOT=%q\n' "$S_ROOT"
+  printf 'STATE=%q\n' "$S_STATE"
+  printf 'CERT=%q\n' "$S_CERT"
+}
+
+all_domains() {
+  local f d
+  for f in "$R$ETC/domains"/*.conf; do
+    [ -f "$f" ] || continue
+    d=${f##*/}; d=${d%.conf}
+    if valid_domain "$d"; then printf '%s\n' "$d"; else warn "Überspringe $f (ungültiger Domainname)."; fi
+  done
+}
+
+# names_free <domain> <namen…> – kein Name darf Domain oder Alias einer anderen Domain sein
+names_free() {
+  local d=$1 od n m f
+  shift
+  for f in "$R$ETC/domains"/*.conf; do
+    [ -f "$f" ] || continue
+    od=${f##*/}; od=${od%.conf}
+    [ "$od" != "$d" ] || continue
+    O_ALIASES=''
+    read_kv "$f" O_ ALIASES
+    for n in "$@"; do
+      for m in $od $O_ALIASES; do
+        [ "$n" != "$m" ] || die "$n gehört schon zu Domain $od."
+      done
+    done
+  done
+}
+
+# dedupe <liste> – entfernt doppelte Einträge, Reihenfolge bleibt
+dedupe() {
+  local out='' a
+  for a in $1; do
+    case " $out " in *" $a "*) ;; *) out="$out${out:+ }$a" ;; esac
+  done
+  printf '%s' "$out"
+}
+
+# cert_dir <domain> – logisches Zertifikatsverzeichnis (letsencrypt vor importiert) oder leer
+cert_dir() {
+  if [ -f "$R$LE_LIVE/$1/fullchain.pem" ] && [ -f "$R$LE_LIVE/$1/privkey.pem" ]; then
+    printf '%s' "$LE_LIVE/$1"
+  elif [ -f "$R$ETC/certs/$1/fullchain.pem" ] && [ -f "$R$ETC/certs/$1/privkey.pem" ]; then
+    printf '%s' "$ETC/certs/$1"
+  fi
+}
+
+cert_kind() {
+  case "$(cert_dir "$1")" in
+    "$LE_LIVE"/*) echo letsencrypt ;;
+    '')           echo none ;;
+    *)            echo imported ;;
+  esac
+}
+
+# cert_enddate <pem> – Ablaufdatum als JJJJ-MM-TT (openssl, ohne date-Unterschiede GNU/BSD)
+cert_enddate() {
+  local line mon day year m
+  line=$(openssl x509 -enddate -noout -in "$1" 2>/dev/null) || { printf '?'; return 0; }
+  read -r mon day _ year _ <<<"${line#notAfter=}"
+  case "$mon" in
+    Jan) m=01 ;; Feb) m=02 ;; Mar) m=03 ;; Apr) m=04 ;; May) m=05 ;; Jun) m=06 ;;
+    Jul) m=07 ;; Aug) m=08 ;; Sep) m=09 ;; Oct) m=10 ;; Nov) m=11 ;; Dec) m=12 ;;
+    *) printf '?'; return 0 ;;
+  esac
+  printf '%s-%s-%02d' "$year" "$m" "$((10#$day))"
+}
+
+# ---------------------------------------------------------------- vhost erzeugen
+
+# listen_lines <port> [ssl] – eine oder zwei listen-Zeilen nach LISTEN_IP/LISTEN_IP6
+listen_lines() {
+  local port=$1 suf=${2:+ $2} out
+  if [ -n "$LISTEN_IP" ]; then out="listen $LISTEN_IP:$port$suf;"; else out="listen $port$suf;"; fi
+  case "$LISTEN_IP6" in
+    none) ;;
+    '')   out="$out"$'\n'"listen [::]:$port$suf;" ;;
+    *)    out="$out"$'\n'"listen [$LISTEN_IP6]:$port$suf;" ;;
+  esac
+  printf '%s' "$out"
+}
+
+# fill_template <vorlage> – ersetzt die Platzhalter aus den WH_-Variablen (wörtlich, ohne Regex).
+# Mehrzeilige Werte bekommen in jeder Zeile die Einrückung der Platzhalterzeile.
+fill_template() {
+  awk '
+    function repl(s, key, val,    out, i) {
+      out = ""
+      while ((i = index(s, key)) > 0) { out = out substr(s, 1, i - 1) val; s = substr(s, i + length(key)) }
+      return out s
+    }
+    BEGIN { n = split("domain server_names root port cert key listen_ssl snippets_ssl owner php_socket", k, " ") }
+    {
+      line = $0
+      match(line, /^[ \t]*/); ind = substr(line, 1, RLENGTH)
+      for (j = 1; j <= n; j++) {
+        if (index(line, "%" k[j] "%") == 0) continue
+        v = ENVIRON["WH_" k[j]]; gsub(/\n/, "\n" ind, v)
+        line = repl(line, "%" k[j] "%", v)
+      }
+      print line
+    }' "$1"
+}
+
+# vhost_build <domain> <ausgabedatei> – schreibt den vhost; S_STATE sagt danach, ob er aktiv ist
+vhost_build() {
+  local d=$1 out=$2 tpl names cdir
+  state_load "$d"
+  tpl="$R$ETC/templates/$S_TEMPLATE.conf"
+  [ -f "$tpl" ] || die "$d: Vorlage $S_TEMPLATE fehlt ($ETC/templates/$S_TEMPLATE.conf, webhost template put)."
+  if [ -z "$S_PORT" ] && grep -q '%port%' "$tpl"; then
+    die "$d: Vorlage $S_TEMPLATE braucht einen Port (webhost set $d PORT=<n>)."
+  fi
+  names=$d
+  [ -z "$S_ALIASES" ] || names="$d $S_ALIASES"
+  cdir=$(cert_dir "$d")
+  {
+    printf '# Erzeugt von webhost für %s (Vorlage %s). Nicht von Hand ändern, webhost render überschreibt.\n\n' "$d" "$S_TEMPLATE"
+    printf 'server {\n'
+    listen_lines 80 | sed 's/^/    /'
+    cat <<EOF
+
+    server_name $names;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root $ACME_ROOT;
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+
+    include $ETC/domains/$d/http.d/*.conf;
+
+    location / {
+        return 301 https://\$host\$request_uri;
+    }
+}
+
+EOF
+    if [ -n "$cdir" ]; then
+      WH_domain=$d WH_server_names=$names WH_root=$S_ROOT WH_port=$S_PORT \
+      WH_cert="$cdir/fullchain.pem" WH_key="$cdir/privkey.pem" \
+      WH_listen_ssl=$(listen_lines 443 ssl) \
+      WH_snippets_ssl="include $ETC/domains/$d/ssl.d/*.conf;" \
+      WH_owner=$S_OWNER WH_php_socket=$PHP_SOCKET \
+        fill_template "$tpl"
+    else
+      printf '# Noch kein Zertifikat, der HTTPS-Block fehlt (webhost ssl %s).\n' "$d"
+    fi
+  } >"$out"
+}
+
+# ---------------------------------------------------------------- Transaktion
+#
+# Jede geänderte Datei wird vorher gesichert (oder als „fehlte“ vermerkt). txn_commit prüft mit
+# nginx -t und legt bei Fehler alles zurück. Bricht das Skript vorher ab, legt der EXIT-Trap zurück.
+
+TXN_DIR=''
+TXN_N=0
+TXN_CHANGED=0
+
+txn_begin() {
+  TXN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/webhost.XXXXXX") || die "mktemp fehlgeschlagen."
+  : >"$TXN_DIR/list"
+  : >"$TXN_DIR/paths"
+  TXN_N=0
+  TXN_CHANGED=0
+}
+
+txn_save() {
+  local path=$1
+  if grep -qxF -- "$path" "$TXN_DIR/paths"; then return 0; fi
+  printf '%s\n' "$path" >>"$TXN_DIR/paths"
+  TXN_N=$((TXN_N + 1))
+  if [ -e "$path" ]; then
+    cp -p "$path" "$TXN_DIR/$TXN_N"
+    printf '%s\tpresent\t%s\n' "$TXN_N" "$path" >>"$TXN_DIR/list"
+  else
+    printf '%s\tabsent\t%s\n' "$TXN_N" "$path" >>"$TXN_DIR/list"
+  fi
+}
+
+# txn_write <ziel> <quelle> [<modus>] – atomar ersetzen, nichts tun bei gleichem Inhalt
+txn_write() {
+  local path=$1 src=$2 mode=${3:-644} tmp
+  if [ -f "$path" ] && cmp -s "$src" "$path"; then return 0; fi
+  txn_save "$path"
+  mkdir -p "$(dirname "$path")"
+  tmp="$path.webhost-tmp.$$"
+  cp "$src" "$tmp"
+  chmod "$mode" "$tmp"
+  mv -f "$tmp" "$path"
+  TXN_CHANGED=$((TXN_CHANGED + 1))
+}
+
+txn_rm() {
+  [ -e "$1" ] || return 0
+  txn_save "$1"
+  rm -f "$1"
+  TXN_CHANGED=$((TXN_CHANGED + 1))
+}
+
+txn_mv() {
+  [ -e "$1" ] || return 0
+  txn_save "$1"
+  txn_save "$2"
+  mkdir -p "$(dirname "$2")"
+  mv -f "$1" "$2"
+  TXN_CHANGED=$((TXN_CHANGED + 1))
+}
+
+txn_rollback() {
+  local lines=() line n kind path i
+  while IFS= read -r line; do lines[${#lines[@]}]=$line; done <"$TXN_DIR/list"
+  i=${#lines[@]}
+  while [ "$i" -gt 0 ]; do
+    i=$((i - 1))
+    IFS=$'\t' read -r n kind path <<<"${lines[$i]}"
+    if [ "$kind" = present ]; then
+      mkdir -p "$(dirname "$path")"
+      cp -p "$TXN_DIR/$n" "$path.webhost-tmp.$$" && mv -f "$path.webhost-tmp.$$" "$path"
+    else
+      rm -f "$path"
+    fi
+  done
+}
+
+txn_cleanup() {
+  [ -z "$TXN_DIR" ] || rm -rf "$TXN_DIR"
+  TXN_DIR=''
+}
+
+# Bei Abbruch mitten in einer Transaktion den alten Stand zurücklegen
+on_exit() {
+  local rc=$?
+  if [ -n "$TXN_DIR" ] && [ -d "$TXN_DIR" ]; then
+    if [ "$TXN_CHANGED" -gt 0 ]; then
+      warn "Abbruch: lege den vorherigen Stand zurück."
+      txn_rollback
+    fi
+    txn_cleanup
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
+
+# txn_archive <bezeichnung> – gesicherte alte Dateien nach $BACKUP_DIR/txn/ (die letzten $BACKUP_KEEP)
+txn_archive() {
+  local label=$1 dir n kind path old
+  grep -q "$(printf '\tpresent\t')" "$TXN_DIR/list" || return 0
+  dir="$R$BACKUP_DIR/txn/$(date +%Y%m%d-%H%M%S)-$$-$label"
+  mkdir -p "$dir"
+  while IFS=$'\t' read -r n kind path; do
+    [ "$kind" = present ] || continue
+    cp -p "$TXN_DIR/$n" "$dir/$n"
+    printf '%s\t%s\n' "$n" "${path#"$R"}" >>"$dir/MANIFEST"
+  done <"$TXN_DIR/list"
+  # Ältere Sicherungen über $BACKUP_KEEP hinaus löschen (Namen sortieren nach Zeit)
+  for old in "$R$BACKUP_DIR/txn"/*; do printf '%s\n' "${old##*/}"; done | sort -r | tail -n +$((BACKUP_KEEP + 1)) |
+    while IFS= read -r old; do rm -rf "$R$BACKUP_DIR/txn/$old"; done
+}
+
+# txn_commit <bezeichnung> – nginx -t, bei Fehler zurücklegen (Exit 1), sonst nginx neu laden
+txn_commit() {
+  local label=$1 out
+  if [ "$TXN_CHANGED" -eq 0 ]; then
+    txn_cleanup
+    ok "Keine Änderung."
+    return 0
+  fi
+  if ! out=$(nginx -t 2>&1); then
+    printf '%s\n' "$out" | sed 's/^/    /' >&2
+    txn_rollback
+    txn_cleanup
+    die "nginx -t ist fehlgeschlagen, der vorherige Stand ist zurückgelegt."
+  fi
+  txn_archive "$label"
+  txn_cleanup
+  systemctl reload nginx || die "systemctl reload nginx ist fehlgeschlagen (Konfiguration ist geschrieben und gültig)."
+  ok "nginx neu geladen."
+}
+
+# render_domain <domain> – vhost der Domain in die laufende Transaktion
+render_domain() {
+  local d=$1 tmp="$TXN_DIR/vhost.$1"
+  vhost_build "$d" "$tmp"
+  if [ "$S_STATE" = active ]; then
+    txn_write "$(vhost_file "$d")" "$tmp"
+  else
+    txn_rm "$(vhost_file "$d")"
+  fi
+}
+
+# write_state <domain> – S_-Variablen in die laufende Transaktion
+write_state() {
+  state_text "$1" >"$TXN_DIR/state.$1"
+  txn_write "$(state_file "$1")" "$TXN_DIR/state.$1" 644
+}
+
+# ---------------------------------------------------------------- Sperre
+
+lock() {
+  command -v flock >/dev/null 2>&1 || return 0
+  mkdir -p "$(dirname "$R$LOCK_FILE")"
+  exec 9>"$R$LOCK_FILE"
+  flock -w 120 9 || die "Eine andere webhost-Ausführung läuft noch (Sperre $LOCK_FILE)."
+}
+
+is_root() { [ "$(id -u)" = 0 ]; }
+
+# ---------------------------------------------------------------- Befehle
+
+cmd_add() {
+  [ $# -ge 1 ] || usage_die "webhost add <domain> --template <name> …"
+  local d=$1 tpl='' aliases='' port='' owner='' root='' staged=0 nossl=0 a
+  shift
+  need_domain "$d"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --template) opt_val "$@"; tpl=$2; shift 2 ;;
+      --alias)    opt_val "$@"; aliases="$aliases${aliases:+ }$2"; shift 2 ;;
+      --port)     opt_val "$@"; port=$2; shift 2 ;;
+      --owner)    opt_val "$@"; owner=$2; shift 2 ;;
+      --root)     opt_val "$@"; root=$2; shift 2 ;;
+      --staged)   staged=1; shift ;;
+      --no-ssl)   nossl=1; shift ;;
+      *) usage_die "Unbekannte Option für add: $1" ;;
+    esac
+  done
+  [ -n "$tpl" ] || usage_die "add braucht --template <name>."
+  need_name "$tpl"
+  for a in $aliases; do
+    valid_domain "$a" || usage_die "Ungültiger Alias: '$a'."
+    [ "$a" != "$d" ] || usage_die "Alias $a ist die Domain selbst."
+  done
+  aliases=$(dedupe "$aliases")
+  [ -z "$port" ] || valid_port "$port" || usage_die "Ungültiger Port: '$port'."
+  owner=${owner:-www-data}
+  valid_user "$owner" || usage_die "Ungültiger Besitzer: '$owner'."
+  root=${root:-$WEB_BASE/$d/public_html}
+  valid_path "$root" || usage_die "Ungültiger Webroot: '$root' (absoluter Pfad ohne Sonderzeichen)."
+  [ -f "$R$ETC/templates/$tpl.conf" ] || die "Vorlage $tpl fehlt ($ETC/templates/$tpl.conf)."
+  if [ -z "$port" ] && grep -q '%port%' "$R$ETC/templates/$tpl.conf"; then
+    usage_die "Vorlage $tpl braucht --port."
+  fi
+  # shellcheck disable=SC2086
+  names_free "$d" "$d" $aliases
+
+  lock
+  if domain_exists "$d"; then
+    state_load "$d"
+    if [ "$S_TEMPLATE" != "$tpl" ] || [ "$S_ALIASES" != "$aliases" ] || [ "$S_PORT" != "$port" ] ||
+       [ "$S_OWNER" != "$owner" ] || [ "$S_ROOT" != "$root" ]; then
+      die "Domain $d ist schon mit anderen Werten angelegt (ändern mit webhost set)."
+    fi
+    info "Domain $d ist schon so angelegt."
+  else
+    step "Lege $d an (Vorlage $tpl)"
+    S_TEMPLATE=$tpl S_ALIASES=$aliases S_PORT=$port S_OWNER=$owner S_ROOT=$root
+    if [ "$staged" = 1 ]; then S_STATE=staged; else S_STATE=active; fi
+    S_CERT=$(cert_kind "$d")
+  fi
+  if [ ! -d "$R$S_ROOT" ]; then
+    mkdir -p "$R$S_ROOT"
+    if is_root; then chown "$S_OWNER:" "$R$S_ROOT" || warn "chown $S_OWNER auf $S_ROOT fehlgeschlagen."; fi
+  fi
+  own_domain_dir "$S_ROOT" "$S_OWNER"
+  mkdir -p "$R$ETC/domains/$d/ssl.d" "$R$ETC/domains/$d/http.d"
+  txn_begin
+  write_state "$d"
+  render_domain "$d"
+  txn_commit add
+  if [ "$S_STATE" = active ] && [ "$nossl" = 0 ] && [ -z "$(cert_dir "$d")" ]; then
+    do_ssl "$d"
+  fi
+}
+
+# own_domain_dir <root> <owner> – liegt der Webroot als $WEB_BASE/<d>/<x>, gehört auch <d>/ dem Besitzer.
+# Deploys legen dort Staging- und Backup-Verzeichnisse neben dem Webroot an (wie unter Hestia /home/<u>/web/<d>/).
+own_domain_dir() {
+  local root=$1 owner=$2 parent
+  parent=${root%/*}
+  [ "${parent%/*}" = "$WEB_BASE" ] || return 0
+  is_root || return 0
+  chown "$owner:" "$R$parent" || warn "chown $owner auf $parent fehlgeschlagen."
+}
+
+# do_ssl <domain> – certbot certonly --webroot, danach neu erzeugen
+do_ssl() {
+  local d=$1 a
+  state_load "$d"
+  [ "$S_STATE" = active ] || die "$d ist noch staged: erst webhost activate $d, sonst erreicht die ACME-Prüfung den webhost-vhost nicht."
+  [ -n "$ACME_EMAIL" ] || die "ACME_EMAIL fehlt in $ETC/webhost.conf."
+  mkdir -p "$R$ACME_ROOT"
+  local args=(certonly --webroot -w "$ACME_ROOT" --cert-name "$d" -d "$d")
+  for a in $S_ALIASES; do args+=(-d "$a"); done
+  args+=(--key-type "$CERT_KEY_TYPE" --non-interactive --agree-tos -m "$ACME_EMAIL" --deploy-hook 'systemctl reload nginx')
+  step "Zertifikat für $d${S_ALIASES:+ $S_ALIASES} (certbot)"
+  certbot "${args[@]}" >&2 || die "certbot ist fehlgeschlagen. Zeigt DNS auf diesen Server? Danach: webhost ssl $d"
+  [ -f "$R$LE_LIVE/$d/fullchain.pem" ] || die "certbot meldet Erfolg, aber $LE_LIVE/$d/fullchain.pem fehlt."
+  state_load "$d"
+  S_CERT=letsencrypt
+  txn_begin
+  write_state "$d"
+  render_domain "$d"
+  txn_commit ssl
+}
+
+cmd_ssl() {
+  [ $# -eq 1 ] || usage_die "webhost ssl <domain>"
+  need_existing "$1"
+  lock
+  do_ssl "$1"
+}
+
+cmd_set() {
+  [ $# -ge 2 ] || usage_die "webhost set <domain> <key>=<value>…"
+  local d=$1 kv key val a old_aliases
+  shift
+  need_existing "$d"
+  lock
+  state_load "$d"
+  old_aliases=$S_ALIASES
+  for kv in "$@"; do
+    case "$kv" in *=*) ;; *) usage_die "Erwartet <key>=<value>, nicht '$kv'." ;; esac
+    key=${kv%%=*}
+    val=${kv#*=}
+    case "$key" in
+      TEMPLATE)
+        need_name "$val"
+        [ -f "$R$ETC/templates/$val.conf" ] || die "Vorlage $val fehlt."
+        S_TEMPLATE=$val ;;
+      PORT)
+        [ -z "$val" ] || valid_port "$val" || usage_die "Ungültiger Port: '$val'."
+        S_PORT=$val ;;
+      OWNER)
+        valid_user "$val" || usage_die "Ungültiger Besitzer: '$val'."
+        S_OWNER=$val ;;
+      ALIASES)
+        for a in $val; do
+          valid_domain "$a" || usage_die "Ungültiger Alias: '$a'."
+          [ "$a" != "$d" ] || usage_die "Alias $a ist die Domain selbst."
+        done
+        S_ALIASES=$(dedupe "$val") ;;
+      *) usage_die "Unbekannter Schlüssel $key (erlaubt: TEMPLATE, PORT, OWNER, ALIASES)." ;;
+    esac
+  done
+  # shellcheck disable=SC2086
+  names_free "$d" $S_ALIASES
+  txn_begin
+  write_state "$d"
+  render_domain "$d"
+  txn_commit set
+  if [ "$S_ALIASES" != "$old_aliases" ] && [ "$(cert_kind "$d")" != none ]; then
+    warn "Aliase geändert: Das Zertifikat deckt sie erst nach webhost ssl $d ab."
+  fi
+}
+
+# read_input <file|-> <ziel> – Datei oder stdin in eine Datei kopieren
+read_input() {
+  if [ "$1" = - ]; then
+    cat >"$2"
+  else
+    [ -f "$1" ] || die "Datei $1 fehlt."
+    cat "$1" >"$2"
+  fi
+}
+
+cmd_snippet() {
+  [ $# -ge 2 ] || usage_die "webhost snippet put|rm|list <domain> …"
+  local sub=$1 d=$2 name='' file='' kind=ssl.d f
+  shift 2
+  need_existing "$d"
+  case "$sub" in
+    put)
+      [ $# -ge 2 ] || usage_die "webhost snippet put <domain> <name> <file|-> [--http]"
+      name=$1 file=$2; shift 2 ;;
+    rm)
+      [ $# -ge 1 ] || usage_die "webhost snippet rm <domain> <name> [--http]"
+      name=$1; shift ;;
+    list)
+      [ $# -eq 0 ] || usage_die "webhost snippet list <domain>"
+      for kind in ssl.d http.d; do
+        for f in "$R$ETC/domains/$d/$kind"/*.conf; do
+          [ -f "$f" ] || continue
+          f=${f##*/}
+          printf '%-7s %s\n' "${kind%.d}" "${f%.conf}"
+        done
+      done
+      return 0 ;;
+    *) usage_die "Unbekannter Unterbefehl: snippet $sub" ;;
+  esac
+  need_name "$name"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --http) kind=http.d; shift ;;
+      *) usage_die "Unbekannte Option: $1" ;;
+    esac
+  done
+  local target="$R$ETC/domains/$d/$kind/$name.conf"
+  lock
+  txn_begin
+  if [ "$sub" = put ]; then
+    read_input "$file" "$TXN_DIR/snippet"
+    txn_write "$target" "$TXN_DIR/snippet"
+    txn_commit snippet-put
+  else
+    [ -e "$target" ] || info "Snippet $name ($kind) gibt es nicht."
+    txn_rm "$target"
+    txn_commit snippet-rm
+  fi
+}
+
+cmd_template() {
+  [ $# -eq 3 ] && [ "$1" = put ] || usage_die "webhost template put <name> <file|->"
+  local name=$2 file=$3 d
+  need_name "$name"
+  lock
+  txn_begin
+  read_input "$file" "$TXN_DIR/template"
+  grep -q '%listen_ssl%' "$TXN_DIR/template" || die "Vorlage ohne %listen_ssl%: Der HTTPS-Block hätte kein listen."
+  grep -q '%snippets_ssl%' "$TXN_DIR/template" || warn "Vorlage ohne %snippets_ssl%: ssl.d-Snippets greifen nicht."
+  txn_write "$R$ETC/templates/$name.conf" "$TXN_DIR/template"
+  while IFS= read -r d; do
+    S_TEMPLATE=''
+    read_kv "$(state_file "$d")" S_ TEMPLATE
+    [ "$S_TEMPLATE" = "$name" ] || continue
+    render_domain "$d"
+  done < <(all_domains)
+  txn_commit template-put
+}
+
+cmd_field() {
+  local what=$1 cdir
+  [ $# -eq 2 ] || usage_die "webhost $what <domain>"
+  need_existing "$2"
+  state_load "$2"
+  case "$what" in
+    root)  printf '%s\n' "$S_ROOT" ;;
+    owner) printf '%s\n' "$S_OWNER" ;;
+    cert)
+      cdir=$(cert_dir "$2")
+      if [ -z "$cdir" ]; then fail "$2 hat kein Zertifikat."; exit 2; fi
+      printf '%s\n' "$cdir" ;;
+  esac
+}
+
+cmd_list() {
+  [ $# -eq 0 ] || usage_die "webhost list"
+  local d cdir c
+  printf '%-36s %-12s %-6s %-7s %s\n' DOMAIN VORLAGE PORT ZUSTAND ZERTIFIKAT
+  while IFS= read -r d; do
+    state_load "$d"
+    cdir=$(cert_dir "$d")
+    if [ -n "$cdir" ]; then c="$(cert_kind "$d") $(cert_enddate "$R$cdir/fullchain.pem")"; else c=none; fi
+    printf '%-36s %-12s %-6s %-7s %s\n' "$d" "$S_TEMPLATE" "${S_PORT:--}" "$S_STATE" "$c"
+  done < <(all_domains)
+}
+
+cmd_show() {
+  [ $# -eq 1 ] || usage_die "webhost show <domain>"
+  need_existing "$1"
+  local d=$1 tmp
+  state_load "$d"
+  # stdout: Zustand als KEY=VALUE für Skripte; alles Weitere für Menschen auf stderr
+  state_text "$d" | sed 1d
+  printf 'Zertifikat: %s\n' "$(cert_dir "$d")" >&2
+  printf 'vhost: %s\n' "$NGINX_CONF_DIR/wh-$d.conf" >&2
+  printf 'Snippets:\n' >&2
+  cmd_snippet list "$d" >&2
+  tmp=$(mktemp "${TMPDIR:-/tmp}/webhost-show.XXXXXX")
+  vhost_build "$d" "$tmp"
+  printf '\n# --- erzeugter vhost ---\n' >&2
+  cat "$tmp" >&2
+  rm -f "$tmp"
+}
+
+cmd_render() {
+  local check=0 domains=() d all=0 rc=0 tmp target f
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --check) check=1 ;;
+      -*) usage_die "Unbekannte Option für render: $1" ;;
+      *) need_existing "$1"; domains+=("$1") ;;
+    esac
+    shift
+  done
+  if [ ${#domains[@]} -eq 0 ]; then
+    all=1
+    while IFS= read -r d; do domains+=("$d"); done < <(all_domains)
+  fi
+  if [ "$check" = 1 ]; then
+    tmp=$(mktemp "${TMPDIR:-/tmp}/webhost-check.XXXXXX")
+    for d in ${domains[@]+"${domains[@]}"}; do
+      vhost_build "$d" "$tmp"
+      target=$(vhost_file "$d")
+      if [ "$S_STATE" = active ]; then
+        if [ ! -f "$target" ]; then
+          warn "$d: vhost fehlt ($NGINX_CONF_DIR/wh-$d.conf)."; rc=2
+        elif ! cmp -s "$tmp" "$target"; then
+          warn "$d: vhost weicht ab:"; diff -u "$target" "$tmp" >&2 || true; rc=2
+        fi
+      elif [ -e "$target" ]; then
+        warn "$d: staged, aber vhost $NGINX_CONF_DIR/wh-$d.conf existiert."; rc=2
+      fi
+    done
+    rm -f "$tmp"
+    if [ "$all" = 1 ]; then
+      for f in "$R$NGINX_CONF_DIR"/wh-*.conf; do
+        [ -f "$f" ] || continue
+        d=${f##*/wh-}; d=${d%.conf}
+        domain_exists "$d" || { warn "Verwaister vhost ohne Domain: $f"; rc=2; }
+      done
+    fi
+    [ "$rc" != 0 ] || ok "Alle vhosts sind aktuell."
+    exit "$rc"
+  fi
+  lock
+  txn_begin
+  for d in ${domains[@]+"${domains[@]}"}; do render_domain "$d"; done
+  if [ "$all" = 1 ]; then
+    for f in "$R$NGINX_CONF_DIR"/wh-*.conf; do
+      [ -f "$f" ] || continue
+      d=${f##*/wh-}; d=${d%.conf}
+      if ! domain_exists "$d"; then warn "Entferne verwaisten vhost $f."; txn_rm "$f"; fi
+    done
+  fi
+  txn_commit render
+}
+
+cmd_activate() {
+  [ $# -eq 1 ] || usage_die "webhost activate <domain>"
+  local d=$1 f
+  need_existing "$d"
+  lock
+  state_load "$d"
+  S_STATE=active
+  txn_begin
+  write_state "$d"
+  render_domain "$d"
+  for f in "$d.conf" "$d.ssl.conf"; do
+    if [ -e "$R$HESTIA_NGINX_DIR/$f" ]; then
+      info "Hestia-vhost $HESTIA_NGINX_DIR/$f → $BACKUP_DIR/hestia-nginx/"
+      txn_mv "$R$HESTIA_NGINX_DIR/$f" "$R$BACKUP_DIR/hestia-nginx/$f"
+    fi
+  done
+  txn_commit activate
+  [ -n "$(cert_dir "$d")" ] || warn "$d hat noch kein Zertifikat, HTTPS antwortet nicht: webhost ssl $d"
+}
+
+cmd_deactivate() {
+  [ $# -eq 1 ] || usage_die "webhost deactivate <domain>"
+  local d=$1 f
+  need_existing "$d"
+  lock
+  state_load "$d"
+  S_STATE=staged
+  txn_begin
+  write_state "$d"
+  txn_rm "$(vhost_file "$d")"
+  for f in "$d.conf" "$d.ssl.conf"; do
+    if [ -e "$R$BACKUP_DIR/hestia-nginx/$f" ]; then
+      if [ -e "$R$HESTIA_NGINX_DIR/$f" ]; then
+        warn "$HESTIA_NGINX_DIR/$f existiert schon, Sicherung bleibt liegen."
+      else
+        info "Hestia-vhost zurück: $HESTIA_NGINX_DIR/$f"
+        txn_mv "$R$BACKUP_DIR/hestia-nginx/$f" "$R$HESTIA_NGINX_DIR/$f"
+      fi
+    fi
+  done
+  txn_commit deactivate
+}
+
+cmd_rm() {
+  [ $# -ge 1 ] || usage_die "webhost rm <domain> [--keep-files]"
+  local d=$1 keep=0 f
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --keep-files) keep=1; shift ;;
+      *) usage_die "Unbekannte Option für rm: $1" ;;
+    esac
+  done
+  need_existing "$d"
+  lock
+  state_load "$d"
+  txn_begin
+  txn_rm "$(vhost_file "$d")"
+  txn_rm "$(state_file "$d")"
+  for f in "$R$ETC/domains/$d"/ssl.d/*.conf "$R$ETC/domains/$d"/http.d/*.conf; do
+    if [ -f "$f" ]; then txn_rm "$f"; fi
+  done
+  if [ "$keep" = 0 ]; then
+    txn_rm "$R$ETC/certs/$d/fullchain.pem"
+    txn_rm "$R$ETC/certs/$d/privkey.pem"
+  fi
+  txn_commit rm
+  rmdir "$R$ETC/domains/$d/ssl.d" "$R$ETC/domains/$d/http.d" "$R$ETC/domains/$d" 2>/dev/null || true
+  rmdir "$R$ETC/certs/$d" 2>/dev/null || true
+  if [ "$keep" = 0 ]; then
+    case "$S_ROOT" in
+      "$WEB_BASE/$d"|"$WEB_BASE/$d"/*)
+        info "Lösche $WEB_BASE/$d"
+        rm -rf "$R${WEB_BASE:?}/${d:?}" ;;
+      *) warn "Webroot $S_ROOT liegt außerhalb von $WEB_BASE/$d und bleibt stehen." ;;
+    esac
+  fi
+  [ ! -d "$R$LE_LIVE/$d" ] || info "Let's-Encrypt-Zertifikat bleibt: certbot delete --cert-name $d"
+  for f in "$d.conf" "$d.ssl.conf"; do
+    [ ! -e "$R$BACKUP_DIR/hestia-nginx/$f" ] || info "Hestia-Sicherung bleibt: $BACKUP_DIR/hestia-nginx/$f"
+  done
+  ok "Domain $d entfernt."
+}
+
+# hestia_field <zeile> <schlüssel> – Wert aus einer web.conf-Zeile (KEY='wert' …), ohne eval
+hestia_field() {
+  local line=" $1" key=$2 v
+  case "$line" in
+    *" $key='"*) v=${line#*" $key='"}; printf '%s' "${v%%"'"*}" ;;
+  esac
+}
+
+cmd_import_hestia() {
+  [ $# -ge 2 ] || usage_die "webhost import-hestia <hestia-user> <domain> --template <name> [--port <n>] [--dry-run]"
+  local u=$1 d=$2 tpl='' port='' dry=0 webconf line l aliases='' a f name kind hconf src dst have_cert=0
+  shift 2
+  valid_user "$u" || usage_die "Ungültiger Hestia-Benutzer: '$u'."
+  need_domain "$d"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --template) opt_val "$@"; tpl=$2; shift 2 ;;
+      --port)     opt_val "$@"; port=$2; shift 2 ;;
+      --dry-run)  dry=1; shift ;;
+      *) usage_die "Unbekannte Option für import-hestia: $1" ;;
+    esac
+  done
+  [ -n "$tpl" ] || usage_die "import-hestia braucht --template <name>."
+  need_name "$tpl"
+  [ -z "$port" ] || valid_port "$port" || usage_die "Ungültiger Port: '$port'."
+  [ -f "$R$ETC/templates/$tpl.conf" ] || die "Vorlage $tpl fehlt ($ETC/templates/$tpl.conf)."
+  if [ -z "$port" ] && grep -q '%port%' "$R$ETC/templates/$tpl.conf"; then usage_die "Vorlage $tpl braucht --port."; fi
+
+  webconf="$R$HESTIA_DIR/data/users/$u/web.conf"
+  [ -f "$webconf" ] || die "$HESTIA_DIR/data/users/$u/web.conf fehlt."
+  line=''
+  while IFS= read -r l; do
+    case "$l" in "DOMAIN='$d' "*|"DOMAIN='$d'") line=$l; break ;; esac
+  done <"$webconf"
+  [ -n "$line" ] || die "$d steht nicht in der web.conf von $u."
+  for a in $(hestia_field "$line" ALIAS | tr ',' ' '); do
+    if valid_domain "$a" && [ "$a" != "$d" ]; then aliases="$aliases${aliases:+ }$a"
+    else warn "Alias '$a' übersprungen (ungültig oder Wildcard)."; fi
+  done
+  aliases=$(dedupe "$aliases")
+  [ -z "$(hestia_field "$line" CUSTOM_DOCROOT)" ] ||
+    warn "Hestia nutzt CUSTOM_DOCROOT, kopiert wird trotzdem public_html."
+  [ -z "$(hestia_field "$line" PROXY)" ] || info "Hestia-Proxy-Vorlage war: $(hestia_field "$line" PROXY)"
+
+  src="$R/home/$u/web/$d/public_html"
+  hconf="$R/home/$u/conf/web/$d"
+  [ -d "$src" ] || die "Webroot /home/$u/web/$d/public_html fehlt."
+  local root="$WEB_BASE/$d/public_html"
+
+  # shellcheck disable=SC2086
+  names_free "$d" "$d" $aliases
+  if domain_exists "$d"; then
+    state_load "$d"
+    [ "$S_STATE" = staged ] || die "$d ist schon aktiv, erneuter Import nur im Zustand staged (vorher webhost deactivate $d)."
+  fi
+
+  step "Import $d von Hestia-Benutzer $u (Vorlage $tpl${port:+, Port $port})"
+  info "Aliase: ${aliases:-keine}"
+  info "Webroot: /home/$u/web/$d/public_html → $root (rsync)"
+  for f in "$hconf"/nginx.ssl.conf_* "$hconf"/nginx.conf_*; do
+    [ -f "$f" ] || continue
+    case "${f##*/}" in
+      nginx.ssl.conf_*) name=${f##*/nginx.ssl.conf_}; kind=ssl.d ;;
+      *)                name=${f##*/nginx.conf_}; kind=http.d ;;
+    esac
+    if valid_name "$name"; then
+      info "Snippet ${f##*/} → $kind/$name.conf"
+      ! grep -q "/home/$u/" "$f" || warn "Snippet ${f##*/} verweist auf /home/$u/ – nach dem Umzug anpassen."
+    else
+      warn "Snippet ${f##*/} übersprungen (Name nicht [a-z0-9_-])."
+    fi
+  done
+  if [ -f "$hconf/ssl/$d.crt" ] && [ -f "$hconf/ssl/$d.key" ]; then
+    info "Zertifikat → $ETC/certs/$d/ (fullchain = crt + ca)"
+    have_cert=1
+  else
+    warn "Kein Hestia-Zertifikat in /home/$u/conf/web/$d/ssl/, CERT=none."
+  fi
+  if [ "$dry" = 1 ]; then ok "Probelauf, nichts geschrieben."; return 0; fi
+
+  command -v rsync >/dev/null 2>&1 || die "rsync fehlt."
+  lock
+  mkdir -p "$R$root" "$R$ETC/domains/$d/ssl.d" "$R$ETC/domains/$d/http.d"
+  rsync -a --delete "$src/" "$R$root/" || die "rsync ist fehlgeschlagen."
+  own_domain_dir "$root" "$u"
+  ok "Webroot kopiert."
+
+  txn_begin
+  for f in "$hconf"/nginx.ssl.conf_* "$hconf"/nginx.conf_*; do
+    [ -f "$f" ] || continue
+    case "${f##*/}" in
+      nginx.ssl.conf_*) name=${f##*/nginx.ssl.conf_}; kind=ssl.d ;;
+      *)                name=${f##*/nginx.conf_}; kind=http.d ;;
+    esac
+    valid_name "$name" || continue
+    txn_write "$R$ETC/domains/$d/$kind/$name.conf" "$f"
+  done
+  if [ "$have_cert" = 1 ]; then
+    dst="$R$ETC/certs/$d"
+    if [ -f "$hconf/ssl/$d.ca" ]; then
+      awk 1 "$hconf/ssl/$d.crt" "$hconf/ssl/$d.ca" >"$TXN_DIR/fullchain"
+    else
+      awk 1 "$hconf/ssl/$d.crt" >"$TXN_DIR/fullchain"
+    fi
+    (umask 077; awk 1 "$hconf/ssl/$d.key" >"$TXN_DIR/privkey")
+    mkdir -p "$dst"
+    chmod 700 "$dst"
+    txn_write "$dst/fullchain.pem" "$TXN_DIR/fullchain" 644
+    txn_write "$dst/privkey.pem" "$TXN_DIR/privkey" 600
+  fi
+  S_TEMPLATE=$tpl S_ALIASES=$aliases S_PORT=$port S_OWNER=$u S_ROOT=$root S_STATE=staged
+  S_CERT=$(cert_kind "$d")
+  write_state "$d"
+  render_domain "$d"
+  txn_commit import-hestia
+  ok "$d ist staged. Prüfen mit webhost show $d, dann webhost activate $d."
+}
+
+# ---------------------------------------------------------------- Datenbank
+
+mysql_root() { mysql --protocol=socket -u root -N -B "$@"; }
+
+db_exists() {
+  local out
+  out=$(mysql_root -e "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='$1'") ||
+    die "mysql-Abfrage ist fehlgeschlagen."
+  [ -n "$out" ]
+}
+
+db_user_exists() {
+  local out
+  out=$(mysql_root -e "SELECT User FROM mysql.user WHERE User='$1' AND Host='localhost'") ||
+    die "mysql-Abfrage ist fehlgeschlagen."
+  [ -n "$out" ]
+}
+
+cmd_db() {
+  [ $# -ge 2 ] || usage_die "webhost db add|exists <name> …"
+  local sub=$1 name=$2 user='' pw grant_name re_db='^[a-z0-9_]{1,64}$' re_user='^[a-z0-9_]{1,32}$'
+  shift 2
+  [[ $name =~ $re_db ]] || usage_die "Ungültiger DB-Name: '$name' (a-z, 0-9, _, höchstens 64 Zeichen)."
+  case "$sub" in
+    exists)
+      [ $# -eq 0 ] || usage_die "webhost db exists <name>"
+      if db_exists "$name"; then exit 0; fi
+      exit 2 ;;
+    add) ;;
+    *) usage_die "Unbekannter Unterbefehl: db $sub" ;;
+  esac
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --user) opt_val "$@"; user=$2; shift 2 ;;
+      *) usage_die "Unbekannte Option für db add: $1" ;;
+    esac
+  done
+  user=${user:-$name}
+  [[ $user =~ $re_user ]] || usage_die "Ungültiger DB-Benutzer: '$user' (a-z, 0-9, _, höchstens 32 Zeichen; sonst --user)."
+  if db_exists "$name"; then
+    fail "Datenbank $name existiert schon. Kein neues Passwort; Zugangsdaten stehen in der Env-Datei des Projekts."
+    exit 2
+  fi
+  if db_user_exists "$user"; then
+    fail "MySQL-Benutzer $user@localhost existiert schon. Kein neues Passwort; anderen Namen mit --user wählen."
+    exit 2
+  fi
+  pw=$(openssl rand -hex 24) || die "openssl rand ist fehlgeschlagen."
+  [ ${#pw} -eq 48 ] || die "Passwort konnte nicht erzeugt werden."
+  # _ ist in GRANT ein Platzhalter für ein beliebiges Zeichen
+  grant_name=$(printf '%s' "$name" | sed 's/_/\\_/g')
+  # SQL über stdin, damit das Passwort nicht in der Prozessliste steht
+  mysql_root <<SQL || die "Anlegen von $name ist fehlgeschlagen."
+CREATE DATABASE IF NOT EXISTS \`$name\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS '$user'@'localhost' IDENTIFIED BY '$pw';
+GRANT ALL PRIVILEGES ON \`$grant_name\`.* TO '$user'@'localhost';
+FLUSH PRIVILEGES;
+SQL
+  ok "Datenbank $name mit Benutzer $user@localhost angelegt."
+  printf 'DB_NAME=%s\nDB_USER=%s\nDB_PASSWORD=%s\n' "$name" "$user" "$pw"
+}
+
+# ---------------------------------------------------------------- doctor
+
+cmd_doctor() {
+  [ $# -eq 0 ] || usage_die "webhost doctor"
+  local rc=0 out d cdir f p ports='' have_ss=0
+  step "nginx -t"
+  if out=$(nginx -t 2>&1); then ok "nginx -t ok."; else
+    printf '%s\n' "$out" | sed 's/^/    /' >&2; fail "nginx -t ist fehlgeschlagen."; rc=1
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    have_ss=1
+    ports=" $(ss -Hltn 2>/dev/null | awk '{ n = split($4, a, ":"); print a[n] }' | tr '\n' ' ') "
+  else
+    warn "ss fehlt, Ports werden nicht geprüft."
+  fi
+  step "Domains"
+  while IFS= read -r d; do
+    state_load "$d"
+    cdir=$(cert_dir "$d")
+    if [ -z "$cdir" ]; then
+      warn "$d: kein Zertifikat."; [ "$rc" != 0 ] || rc=2
+    elif ! openssl x509 -checkend 1209600 -noout -in "$R$cdir/fullchain.pem" >/dev/null 2>&1; then
+      warn "$d: Zertifikat läuft in weniger als 14 Tagen ab ($(cert_enddate "$R$cdir/fullchain.pem"))."; [ "$rc" != 0 ] || rc=2
+    fi
+    if [ "$S_STATE" = active ] && [ ! -f "$(vhost_file "$d")" ]; then
+      warn "$d: aktiv, aber vhost fehlt (webhost render $d)."; [ "$rc" != 0 ] || rc=2
+    fi
+    [ "$have_ss" = 1 ] || continue
+    p=$S_PORT
+    for f in "$R$ETC/domains/$d"/ssl.d/*.conf "$R$ETC/domains/$d"/http.d/*.conf; do
+      [ -f "$f" ] || continue
+      p="$p $(grep -Eo 'proxy_pass[[:space:]]+https?://(127\.0\.0\.1|localhost):[0-9]+' "$f" | sed 's/.*://' | tr '\n' ' ')"
+    done
+    for f in $p; do
+      case "$ports" in *" $f "*) ;; *) warn "$d: auf Port $f lauscht niemand."; [ "$rc" != 0 ] || rc=2 ;; esac
+    done
+  done < <(all_domains)
+  [ "$rc" != 0 ] || ok "Keine Befunde."
+  exit "$rc"
+}
+
+# ---------------------------------------------------------------- mail
+
+cmd_mail() {
+  local here
+  here=$(cd "$(dirname "$0")" && pwd)
+  if [ -x "$here/webhost-mail" ]; then exec "$here/webhost-mail" "$@"; fi
+  if [ -x /usr/local/sbin/webhost-mail ]; then exec /usr/local/sbin/webhost-mail "$@"; fi
+  die "webhost-mail ist nicht installiert."
+}
+
+# ---------------------------------------------------------------- Hauptprogramm
+
+main() {
+  [ $# -ge 1 ] || { usage; exit 3; }
+  local cmd=$1
+  shift
+  case "$cmd" in
+    help|-h|--help) usage; exit 0 ;;
+    mail) cmd_mail "$@" ;;
+  esac
+  load_config
+  case "$cmd" in
+    add)           cmd_add "$@" ;;
+    set)           cmd_set "$@" ;;
+    ssl)           cmd_ssl "$@" ;;
+    snippet)       cmd_snippet "$@" ;;
+    template)      cmd_template "$@" ;;
+    root|owner|cert) cmd_field "$cmd" "$@" ;;
+    list)          cmd_list "$@" ;;
+    show)          cmd_show "$@" ;;
+    render)        cmd_render "$@" ;;
+    activate)      cmd_activate "$@" ;;
+    deactivate)    cmd_deactivate "$@" ;;
+    rm)            cmd_rm "$@" ;;
+    import-hestia) cmd_import_hestia "$@" ;;
+    db)            cmd_db "$@" ;;
+    doctor)        cmd_doctor "$@" ;;
+    *) usage_die "Unbekannter Befehl: $cmd" ;;
+  esac
+}
+
+main "$@"

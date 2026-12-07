@@ -2,51 +2,70 @@
 # Läuft auf dem Server (als root). Liegt im Release-Paket und nach der Installation unter
 # /opt/projecttemplate/bin/setup.sh, erreichbar als Befehl `projecttemplate`.
 #
-#   setup.sh install --domain app.example.org [--hestia-user admin]   Erstinstallation aus diesem Paket
+#   setup.sh install --domain app.example.org [--hestia-user admin] [--hosting webhost|hestia|plain]
+#                                      Erstinstallation aus diesem Paket
 #   setup.sh update                    neue Version aus diesem Paket einspielen
 #   setup.sh rollback                  vorheriges Release aktivieren
 #   setup.sh status                    Version, Dienst, Health
 #   setup.sh logs                      Log des Dienstes mitlesen
 #   setup.sh restart                   Dienst neu starten
 #   setup.sh backup [--tag <tag>]      sofort auf die Storage Box sichern (braucht den backup-agent)
+#   setup.sh migrate-webhost           bestehende HestiaCP-Installation auf webhost umstellen
+#   setup.sh migrate-hestia            Rückweg: webhost deactivate, wieder HestiaCP
+#
+# Webserver (HOSTING in /etc/projecttemplate/install.conf):
+#   webhost  Server-Werkzeug webhost (docs/dockpanel-migration.md): Domain mit Vorlage projecttemplate,
+#            Let's Encrypt über webhost ssl, Oberfläche im Webroot der Domain (webhost root)
+#   hestia   HestiaCP: Oberfläche im public_html der Domain, Nginx-Template projecttemplate
+#   plain    eigene nginx-Site (nur HTTP – TLS z. B. mit certbot), nginx zeigt auf current/
+# install wählt: --hosting; sonst hestia bei --hestia-user oder bestehender Hestia-Installation
+# (install.conf); sonst webhost, wenn installiert; sonst hestia, wenn HestiaCP da ist; sonst plain.
+# migrate-webhost holt die Domain per webhost import-hestia, aktiviert sie und setzt HOSTING=webhost.
+# Rückweg: migrate-hestia (webhost deactivate <domain>, HOSTING=hestia, Oberfläche zurück ins
+# public_html) – von Hand: webhost deactivate <domain>, in install.conf HOSTING=hestia, setup.sh update.
 #
 # Aufbau auf dem Server:
 #   /opt/projecttemplate/releases/<version>/   Jar und public_html je Release
 #   /opt/projecttemplate/current               Symlink auf das aktive Release
 #   /etc/projecttemplate/projecttemplate.env   Konfiguration und Zugangsdaten (0600)
+#   /etc/projecttemplate/install.conf          DOMAIN, HESTIA_USER, HOSTING
 #   projecttemplate.service                    systemd-Dienst, lauscht nur auf 127.0.0.1
 #
-# Mit HestiaCP wird die Oberfläche ins public_html der Domain gelegt und ein Nginx-Template
-# aktiviert; ohne HestiaCP eine eigene nginx-Site angelegt (nur HTTP – TLS z. B. mit certbot).
 # Schlägt der Health-Check nach dem Neustart fehl, wird auf das vorherige Release zurückgestellt.
 #
 # Ist auf dem Server der Backup-Agent von LicenseHub eingerichtet, meldet install das Projekt
 # dort als Ziel an (conf/backup-target.json), und update sichert vor dem Einspielen.
 #
+# SETUP_ROOT (nur für Tests, deploy/setup.test.sh): Präfix für alle Pfade auf dem Server.
+#
 # Exit-Codes: 0 ok, 1 Fehler, 2 Env-Datei muss noch ausgefüllt werden.
 set -euo pipefail
 
 APP=projecttemplate
-BASE=/opt/$APP
+ROOT_PREFIX="${SETUP_ROOT:-}"
+BASE=$ROOT_PREFIX/opt/$APP
 BIN=$BASE/bin
 RELEASES=$BASE/releases
 CURRENT=$BASE/current
-CONF_DIR=/etc/$APP
+CONF_DIR=$ROOT_PREFIX/etc/$APP
 ENV_FILE=$CONF_DIR/$APP.env
 INSTALL_CONF=$CONF_DIR/install.conf
+SYSTEMD_DIR=$ROOT_PREFIX/etc/systemd/system
 SERVICE=$APP
 FIRST_PORT=8100
 KEEP_RELEASES=5
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-120}
-HESTIA=/usr/local/hestia
+HESTIA=$ROOT_PREFIX/usr/local/hestia
 HBIN=$HESTIA/bin
+# Liegt neben diesem Skript (Paket bzw. $BIN): Vorlagen unter conf/
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 step() { echo "==> $*"; }
 info() { echo "    $*"; }
 warn() { echo "!   $*" >&2; }
 die()  { echo "✗   $*" >&2; exit 1; }
 
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^# Aufbau/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
 # ---------------------------------------------------------------- Helfer
 
@@ -77,10 +96,21 @@ load_port() {
   HEALTH_URL="http://127.0.0.1:$APP_PORT/api/version"
 }
 
+# Ältere install.conf haben kein HOSTING: mit HESTIA_USER war es Hestia, sonst plain. So bleibt eine
+# bestehende Installation beim bisherigen Weg, bis sie bewusst umgestellt wird (migrate-webhost).
 load_install_conf() {
-  DOMAIN=""; HESTIA_USER=""
+  DOMAIN=""; HESTIA_USER=""; HOSTING=""
+  [ -f "$INSTALL_CONF" ] || return 0
   # shellcheck disable=SC1090
-  [ ! -f "$INSTALL_CONF" ] || . "$INSTALL_CONF"
+  . "$INSTALL_CONF"
+  if [ -z "$HOSTING" ]; then
+    if [ -n "$HESTIA_USER" ]; then HOSTING=hestia; else HOSTING=plain; fi
+  fi
+}
+
+write_install_conf() {
+  printf 'DOMAIN=%q\nHESTIA_USER=%q\nHOSTING=%q\n' "$DOMAIN" "$HESTIA_USER" "$HOSTING" >"$INSTALL_CONF.tmp"
+  mv -f "$INSTALL_CONF.tmp" "$INSTALL_CONF"
 }
 
 bundle_version() { sed -n 's/^version=//p' "$1/VERSION" 2>/dev/null | head -1; }
@@ -104,10 +134,21 @@ switch_to() {
   mv -Tf "$CURRENT.new" "$CURRENT"
 }
 
-# Mit HestiaCP liegt die Oberfläche im public_html der Domain; ohne zeigt nginx direkt auf current/.
+# Mit HestiaCP und webhost liegt die Oberfläche im Webroot der Domain; plain zeigt nginx direkt auf current/.
 sync_frontend() {
-  [ -n "$HESTIA_USER" ] || return 0
-  local web_root="/home/$HESTIA_USER/web/$DOMAIN/public_html"
+  local web_root owner
+  case "$HOSTING" in
+    hestia)
+      web_root="$ROOT_PREFIX/home/$HESTIA_USER/web/$DOMAIN/public_html"
+      owner="$HESTIA_USER:$HESTIA_USER" ;;
+    webhost)
+      web_root="$(webhost root "$DOMAIN")" || die "webhost root $DOMAIN fehlgeschlagen."
+      owner="$(webhost owner "$DOMAIN")" || die "webhost owner $DOMAIN fehlgeschlagen."
+      [ -n "$web_root" ] && [ "$web_root" != / ] || die "webhost root $DOMAIN liefert keinen Webroot."
+      # Ohne Gruppe: chown nimmt die Login-Gruppe des Besitzers
+      owner="${owner:-$APP}:" ;;
+    *) return 0 ;;
+  esac
   step "Oberfläche $1 → $web_root"
   mkdir -p "$web_root/assets"
   # Erst die neuen Assets dazulegen, dann index.html tauschen – so zeigt index.html nie ins Leere.
@@ -117,7 +158,7 @@ sync_frontend() {
   fi
   rsync -a -c --delete --exclude '/.well-known' --exclude '/assets/' "$RELEASES/$1/public_html/" "$web_root/"
   find "$web_root/assets" -type f -mtime +14 -delete
-  chown -R "$HESTIA_USER:$HESTIA_USER" "$web_root"
+  chown -R "$owner" "$web_root"
 }
 
 # Startet die angegebene Version und prüft sie. Bei Fehler: zurück auf $2 (falls vorhanden).
@@ -177,13 +218,13 @@ print_status() {
   # shellcheck disable=SC2012
   echo "Releases:   $(ls -1t "$RELEASES" 2>/dev/null | tr '\n' ' ')"
   echo "Backend:    $(curl -fsS --max-time 5 "$HEALTH_URL" 2>/dev/null || echo 'keine Antwort') (Port $APP_PORT)"
-  [ -z "$DOMAIN" ] || echo "Domain:     $DOMAIN${HESTIA_USER:+ (HestiaCP-Benutzer $HESTIA_USER)}"
+  [ -z "$DOMAIN" ] || echo "Domain:     $DOMAIN ($(hosting_label))"
   echo
   systemctl --no-pager status "$SERVICE" 2>/dev/null | head -12 || true
 }
 
 require_installed() {
-  [ -f "$ENV_FILE" ] && [ -f "/etc/systemd/system/$SERVICE.service" ] \
+  [ -f "$ENV_FILE" ] && [ -f "$SYSTEMD_DIR/$SERVICE.service" ] \
     || die "$APP ist auf diesem Server noch nicht eingerichtet – erst: setup.sh install --domain <fqdn>"
 }
 
@@ -225,7 +266,10 @@ create_database() {
   [ "$(env_get DB_PASSWORD)" = CHANGE_ME ] || return 0
   local pw db
   pw="$(random_password)"
-  if [ -n "$HESTIA_USER" ]; then
+  if [ "$HOSTING" = webhost ]; then
+    create_database_webhost
+    return 0
+  elif [ "$HOSTING" = hestia ]; then
     # Hestia stellt "<benutzer>_" voran
     db="${HESTIA_USER}_$APP"
     if "$HBIN/v-list-database" "$HESTIA_USER" "$db" >/dev/null 2>&1; then
@@ -254,6 +298,33 @@ create_database() {
   env_set DB_URL "jdbc:mariadb://localhost:3306/$db?allowPublicKeyRetrieval=true"
   env_set DB_USER "$db"
   env_set DB_PASSWORD "$pw"
+}
+
+# webhost db add gibt DB_NAME=…, DB_USER=…, DB_PASSWORD=… aus (Exit 2: existiert schon)
+create_database_webhost() {
+  local out rc=0 name user pw
+  step "Lege Datenbank $APP an (webhost)"
+  out="$(webhost db add "$APP")" || rc=$?
+  if [ "$rc" = 2 ]; then
+    warn "Datenbank $APP existiert schon, Passwort unbekannt → DB_PASSWORD in $ENV_FILE eintragen."
+    return 0
+  elif [ "$rc" != 0 ]; then
+    warn "Datenbank konnte nicht angelegt werden (webhost db add, Exit $rc)."
+    return 0
+  fi
+  name="$(kv_get DB_NAME "$out")"; user="$(kv_get DB_USER "$out")"; pw="$(kv_get DB_PASSWORD "$out")"
+  if [ -z "$name" ] || [ -z "$user" ] || [ -z "$pw" ]; then
+    warn "webhost db add lieferte nicht DB_NAME/DB_USER/DB_PASSWORD → DB_* in $ENV_FILE eintragen."
+    return 0
+  fi
+  env_set DB_URL "jdbc:mariadb://localhost:3306/$name?allowPublicKeyRetrieval=true"
+  env_set DB_USER "$user"
+  env_set DB_PASSWORD "$pw"
+}
+
+# kv_get <schlüssel> <text>: Wert aus KEY=VALUE-Zeilen, eine Ebene '…' oder "…" entfernt
+kv_get() {
+  printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -1 | sed -e "s/^'\(.*\)'\$/\1/" -e 's/^"\(.*\)"$/\1/'
 }
 
 hestia_conf() { grep -oP "^$1='\K[^']*" "$HESTIA/conf/hestia.conf" 2>/dev/null || true; }
@@ -304,6 +375,40 @@ setup_nginx_plain() {
   rm -f "$new"
 }
 
+# Vorlage projecttemplate ablegen; webhost erzeugt den vhost daraus (HTTP-Block mit ACME selbst)
+webhost_template_put() {
+  local tpl="$1/conf/webhost/$APP.conf"
+  [ -f "$tpl" ] || die "Vorlage fehlt: $tpl"
+  webhost template put "$APP" "$tpl" || die "webhost template put $APP fehlgeschlagen."
+}
+
+# Wert aus `webhost show <domain>` (Zeilen KEY=VALUE); leer, wenn die Ausgabe anders aussieht
+webhost_field() { kv_get "$1" "$(webhost show "$DOMAIN" 2>/dev/null || true)"; }
+
+setup_nginx_webhost() {
+  local new=false
+  webhost_template_put "$BUNDLE"
+  if webhost show "$DOMAIN" >/dev/null 2>&1; then
+    # Port nur setzen, wenn er abweicht (oder show ihn nicht verrät – set ist idempotent)
+    if [ "$(webhost_field PORT)" != "$APP_PORT" ]; then
+      step "webhost: Port $APP_PORT für $DOMAIN"
+      webhost set "$DOMAIN" "PORT=$APP_PORT" || die "webhost set $DOMAIN PORT=$APP_PORT fehlgeschlagen."
+    fi
+    # Geänderte Vorlage in den vhost übernehmen
+    webhost render "$DOMAIN" || die "webhost render $DOMAIN fehlgeschlagen."
+  else
+    step "webhost: Lege Domain $DOMAIN an (Vorlage $APP, Port $APP_PORT)"
+    webhost add "$DOMAIN" --template "$APP" --port "$APP_PORT" --owner "$APP" \
+      || die "webhost add $DOMAIN fehlgeschlagen."
+    new=true
+  fi
+  if $new || [ "$(webhost_field CERT)" = none ]; then
+    step "webhost: Zertifikat für $DOMAIN (Let's Encrypt)"
+    webhost ssl "$DOMAIN" \
+      || warn "Zertifikat für $DOMAIN fehlgeschlagen (DNS schon auf diesen Server?) – später: webhost ssl $DOMAIN"
+  fi
+}
+
 # ---------------------------------------------------------------- Backup
 
 backup_agent_ready() { command -v backup-agent >/dev/null 2>&1 && [ -r /etc/backup-agent/agent.env ]; }
@@ -338,27 +443,68 @@ cmd_backup() {
   exec backup-agent run "$APP" --tag "$tag"
 }
 
+# Webserver-Weg für install festlegen (Reihenfolge siehe Kopf)
+choose_hosting() {
+  local opt_hosting="$1" opt_huser="$2"
+  if [ -n "$opt_hosting" ]; then HOSTING="$opt_hosting"
+  elif [ -n "$opt_huser" ]; then HOSTING=hestia
+  elif [ -n "$HOSTING" ]; then :   # bestehende Installation (install.conf) bleibt beim bisherigen Weg
+  elif command -v webhost >/dev/null 2>&1; then HOSTING=webhost
+  elif [ -x "$HBIN/v-list-web-domain" ]; then HOSTING=hestia
+  else HOSTING=plain; fi
+  [ -z "$opt_huser" ] || HESTIA_USER="$opt_huser"
+
+  case "$HOSTING" in
+    hestia)
+      [ -x "$HBIN/v-list-web-domain" ] || die "HestiaCP ist hier nicht installiert (--hestia-user/--hosting hestia)."
+      HESTIA_USER="${HESTIA_USER:-admin}"
+      "$HBIN/v-list-user" "$HESTIA_USER" >/dev/null 2>&1 || die "Hestia-Benutzer '$HESTIA_USER' existiert nicht."
+      "$HBIN/v-list-web-domain" "$HESTIA_USER" "$DOMAIN" >/dev/null 2>&1 \
+        || die "Web-Domain $DOMAIN existiert nicht. In HestiaCP anlegen (mit Let's Encrypt SSL) und erneut ausführen." ;;
+    webhost)
+      [ -z "$opt_huser" ] || die "--hestia-user passt nicht zu --hosting webhost."
+      command -v webhost >/dev/null 2>&1 || die "webhost ist hier nicht installiert (docs/dockpanel-migration.md)." ;;
+    plain)
+      [ -z "$opt_huser" ] || die "--hestia-user angegeben, aber HestiaCP ist hier nicht installiert."
+      HESTIA_USER="" ;;
+    *) die "Unbekanntes --hosting '$HOSTING' (webhost, hestia oder plain)." ;;
+  esac
+}
+
+hosting_label() {
+  case "$HOSTING" in
+    hestia)  echo "HestiaCP-Benutzer $HESTIA_USER" ;;
+    webhost) echo "webhost" ;;
+    *)       echo "eigene nginx-Site" ;;
+  esac
+}
+
+# Skript und Vorlagen nach $BIN, damit status/rollback/migrate-* ohne Paket laufen
+install_bin_files() {
+  install -m 750 "$BUNDLE/setup.sh" "$BIN/setup.sh"
+  install -d "$BIN/conf" && install -m 644 "$BUNDLE/conf/backup-target.json" "$BIN/conf/" 2>/dev/null || true
+  if [ -d "$BUNDLE/conf/webhost" ]; then
+    install -d "$BIN/conf/webhost" && install -m 644 "$BUNDLE/conf/webhost/"*.conf "$BIN/conf/webhost/"
+  fi
+}
+
 cmd_install() {
-  DOMAIN=""; HESTIA_USER=""
+  local opt_domain="" opt_huser="" opt_hosting=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --domain)      DOMAIN="${2:?--domain braucht einen Wert}"; shift 2 ;;
-      --hestia-user) HESTIA_USER="${2:?--hestia-user braucht einen Wert}"; shift 2 ;;
+      --domain)      opt_domain="${2:?--domain braucht einen Wert}"; shift 2 ;;
+      --hestia-user) opt_huser="${2:?--hestia-user braucht einen Wert}"; shift 2 ;;
+      --hosting)     opt_hosting="${2:?--hosting braucht einen Wert}"; shift 2 ;;
       --yes)         shift ;;
       *) die "Unbekannte Option für install: $1" ;;
     esac
   done
   require_bundle
-  [ -n "$DOMAIN" ] || die "--domain <fqdn> angeben."
-  if [ -x "$HBIN/v-list-web-domain" ]; then
-    HESTIA_USER="${HESTIA_USER:-admin}"
-    "$HBIN/v-list-user" "$HESTIA_USER" >/dev/null 2>&1 || die "Hestia-Benutzer '$HESTIA_USER' existiert nicht."
-    "$HBIN/v-list-web-domain" "$HESTIA_USER" "$DOMAIN" >/dev/null 2>&1 \
-      || die "Web-Domain $DOMAIN existiert nicht. In HestiaCP anlegen (mit Let's Encrypt SSL) und erneut ausführen."
-  else
-    [ -z "$HESTIA_USER" ] || die "--hestia-user angegeben, aber HestiaCP ist hier nicht installiert."
-  fi
-  step "Installiere $APP $VERSION für $DOMAIN${HESTIA_USER:+ (HestiaCP-Benutzer $HESTIA_USER)}"
+  [ -n "$opt_domain" ] || die "--domain <fqdn> angeben."
+  load_install_conf
+  DOMAIN="$opt_domain"
+  choose_hosting "$opt_hosting" "$opt_huser"
+  step "Installiere $APP $VERSION für $DOMAIN ($(hosting_label))"
 
   install_packages
   if ! id "$APP" >/dev/null 2>&1; then
@@ -367,10 +513,9 @@ cmd_install() {
   fi
   mkdir -p "$BASE/data" "$RELEASES" "$BIN" "$CONF_DIR"
   chown "$APP:$APP" "$BASE/data"
-  install -m 750 "$BUNDLE/setup.sh" "$BIN/setup.sh"
-  install -d "$BIN/conf" && install -m 644 "$BUNDLE/conf/backup-target.json" "$BIN/conf/" 2>/dev/null || true
-  ln -sfn "$BIN/setup.sh" "/usr/local/bin/$APP"
-  printf 'DOMAIN=%q\nHESTIA_USER=%q\n' "$DOMAIN" "$HESTIA_USER" >"$INSTALL_CONF"
+  install_bin_files
+  mkdir -p "$ROOT_PREFIX/usr/local/bin" && ln -sfn "$BIN/setup.sh" "$ROOT_PREFIX/usr/local/bin/$APP"
+  write_install_conf
 
   create_env_file
   create_database
@@ -384,18 +529,22 @@ cmd_install() {
   fi
   load_port
 
-  if [ -n "$HESTIA_USER" ]; then setup_nginx_hestia; else setup_nginx_plain; fi
+  case "$HOSTING" in
+    hestia)  setup_nginx_hestia ;;
+    webhost) setup_nginx_webhost ;;
+    *)       setup_nginx_plain ;;
+  esac
 
-  if ! cmp -s "$BUNDLE/conf/$APP.service" "/etc/systemd/system/$SERVICE.service"; then
+  if ! cmp -s "$BUNDLE/conf/$APP.service" "$SYSTEMD_DIR/$SERVICE.service"; then
     step "Installiere systemd-Unit $SERVICE.service"
-    install -m 644 "$BUNDLE/conf/$APP.service" "/etc/systemd/system/$SERVICE.service"
+    install -m 644 "$BUNDLE/conf/$APP.service" "$SYSTEMD_DIR/$SERVICE.service"
     systemctl daemon-reload
   fi
   systemctl is-enabled --quiet "$SERVICE" 2>/dev/null || systemctl enable --quiet "$SERVICE"
 
   place_and_activate "$BUNDLE" "$VERSION"
   register_backup
-  echo "✓   $APP $VERSION läuft für $DOMAIN (Port $APP_PORT). Verwaltung: $APP status | logs | restart | rollback"
+  echo "✓   $APP $VERSION läuft für $DOMAIN (Port $APP_PORT, $(hosting_label)). Verwaltung: $APP status | logs | restart | rollback"
 }
 
 cmd_update() {
@@ -406,12 +555,15 @@ cmd_update() {
   load_port
   step "Aktualisiere $APP $(current_version) → $VERSION"
   # Skript und Vorlagen mitziehen, Konfiguration und Daten bleiben unangetastet
-  install -m 750 "$BUNDLE/setup.sh" "$BIN/setup.sh"
-  install -d "$BIN/conf" && install -m 644 "$BUNDLE/conf/backup-target.json" "$BIN/conf/" 2>/dev/null || true
+  install_bin_files
   pre_deploy_backup
-  if [ -n "$HESTIA_USER" ]; then setup_nginx_hestia; fi
-  if ! cmp -s "$BUNDLE/conf/$APP.service" "/etc/systemd/system/$SERVICE.service"; then
-    install -m 644 "$BUNDLE/conf/$APP.service" "/etc/systemd/system/$SERVICE.service"
+  case "$HOSTING" in
+    hestia)  setup_nginx_hestia ;;
+    webhost) command -v webhost >/dev/null 2>&1 || die "HOSTING=webhost, aber webhost ist nicht installiert."
+             setup_nginx_webhost ;;
+  esac
+  if ! cmp -s "$BUNDLE/conf/$APP.service" "$SYSTEMD_DIR/$SERVICE.service"; then
+    install -m 644 "$BUNDLE/conf/$APP.service" "$SYSTEMD_DIR/$SERVICE.service"
     systemctl daemon-reload
   fi
   place_and_activate "$BUNDLE" "$VERSION"
@@ -434,6 +586,69 @@ cmd_rollback() {
   echo "✓   Rollback auf $prev abgeschlossen."
 }
 
+# ---------------------------------------------------------------- Umstellen HestiaCP ↔ webhost
+
+# Bestehende Hestia-Installation auf webhost: Domain importieren (Webroot, Aliase, Snippets,
+# Zertifikat), aktivieren (Hestias nginx-Dateien der Domain gehen beiseite), HOSTING=webhost.
+# Erneut aufrufbar: eine schon importierte Domain wird nur noch aktiviert.
+cmd_migrate_webhost() {
+  [ $# -eq 0 ] || die "migrate-webhost nimmt keine Optionen."
+  require_installed
+  load_install_conf
+  load_port
+  command -v webhost >/dev/null 2>&1 || die "webhost ist hier nicht installiert (docs/dockpanel-migration.md)."
+  [ -n "$DOMAIN" ] || die "Keine DOMAIN in $INSTALL_CONF."
+  case "$HOSTING" in
+    hestia) [ -n "$HESTIA_USER" ] || die "Kein HESTIA_USER in $INSTALL_CONF." ;;
+    webhost) info "$APP läuft schon über webhost – prüfe Domain und Oberfläche." ;;
+    *) die "migrate-webhost geht nur von einer HestiaCP-Installation aus (HOSTING=$HOSTING)." ;;
+  esac
+  step "Stelle $DOMAIN auf webhost um"
+  webhost_template_put "$SCRIPT_DIR"
+  if webhost show "$DOMAIN" >/dev/null 2>&1; then
+    info "$DOMAIN ist in webhost schon angelegt – kein erneuter Import."
+  else
+    [ -n "$HESTIA_USER" ] || die "$DOMAIN fehlt in webhost und HESTIA_USER ist leer."
+    webhost import-hestia "$HESTIA_USER" "$DOMAIN" --template "$APP" --port "$APP_PORT" \
+      || die "webhost import-hestia $HESTIA_USER $DOMAIN fehlgeschlagen – HestiaCP bedient weiter."
+  fi
+  if [ "$(webhost_field PORT)" != "$APP_PORT" ]; then
+    webhost set "$DOMAIN" "PORT=$APP_PORT" || die "webhost set $DOMAIN PORT=$APP_PORT fehlgeschlagen."
+  fi
+  webhost activate "$DOMAIN" \
+    || die "webhost activate $DOMAIN fehlgeschlagen – HestiaCP bedient weiter (Rückweg: webhost deactivate $DOMAIN)."
+  HOSTING=webhost
+  write_install_conf
+  # Seit dem Import kann ein Update ins alte public_html gegangen sein – aktuelles Release nachziehen
+  local cur
+  cur="$(current_version)"
+  [ -z "$cur" ] || sync_frontend "$cur"
+  step "webhost: Zertifikat für $DOMAIN (Let's Encrypt)"
+  webhost ssl "$DOMAIN" \
+    || warn "Let's Encrypt für $DOMAIN fehlgeschlagen – übernommenes Hestia-Zertifikat bleibt aktiv; später: webhost ssl $DOMAIN"
+  echo "✓   $DOMAIN läuft über webhost (HOSTING=webhost). Rückweg: $APP migrate-hestia"
+}
+
+# Rückweg: webhost-vhost entfernen, Hestias nginx-Dateien zurück, Oberfläche wieder ins public_html
+cmd_migrate_hestia() {
+  [ $# -eq 0 ] || die "migrate-hestia nimmt keine Optionen."
+  require_installed
+  load_install_conf
+  load_port
+  [ "$HOSTING" = webhost ] || die "migrate-hestia geht nur von HOSTING=webhost aus (jetzt: $HOSTING)."
+  [ -n "$HESTIA_USER" ] || die "Kein HESTIA_USER in $INSTALL_CONF – die Installation kam nicht aus HestiaCP."
+  [ -x "$HBIN/v-list-web-domain" ] || die "HestiaCP ist hier nicht (mehr) installiert."
+  command -v webhost >/dev/null 2>&1 || die "webhost ist hier nicht installiert."
+  step "Stelle $DOMAIN zurück auf HestiaCP"
+  webhost deactivate "$DOMAIN" || die "webhost deactivate $DOMAIN fehlgeschlagen."
+  HOSTING=hestia
+  write_install_conf
+  local cur
+  cur="$(current_version)"
+  [ -z "$cur" ] || sync_frontend "$cur"
+  echo "✓   $DOMAIN läuft wieder über HestiaCP (HOSTING=hestia)."
+}
+
 # ---------------------------------------------------------------- Einstieg
 
 cmd="${1:-}"
@@ -450,5 +665,7 @@ case "$cmd" in
   logs)     exec journalctl -u "$SERVICE" -f -n 100 ;;
   restart)  require_installed; systemctl restart "$SERVICE"; echo "✓   $SERVICE neu gestartet." ;;
   backup)   require_installed; cmd_backup "$@" ;;
+  migrate-webhost) cmd_migrate_webhost "$@" ;;
+  migrate-hestia)  cmd_migrate_hestia "$@" ;;
   *) usage >&2; die "Unbekannter Befehl: $cmd" ;;
 esac
