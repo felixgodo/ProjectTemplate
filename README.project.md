@@ -48,7 +48,14 @@ cp deploy/deploy.conf.example deploy/deploy.conf     # einmalig: HOST, DOMAIN ei
 Auf dem Server richtet `setup.sh` aus dem Paket alles ein: Systemuser, `/opt/projecttemplate/releases/<version>`,
 `/etc/projecttemplate/projecttemplate.env`, Datenbank, systemd-Dienst und nginx (mit HestiaCP als Template der
 Domain). Ein Update tauscht nur Jar und Oberfläche; schlägt der Health-Check fehl, wird zurückgestellt.
-Auf dem Server selbst: `projecttemplate status | logs | restart | rollback`.
+Auf dem Server selbst: `projecttemplate status | logs | config | restart | rollback | uninstall`.
+
+**Installation beim Kunden** (eigener Rechner, keine Domain): Paket kopieren, entpacken und
+`sudo ./setup.sh install --standalone` – installiert nginx und MariaDB mit, HTTPS mit selbst signiertem
+Zertifikat. Updates: `sudo projecttemplate update projecttemplate-<version>.zip`. Anleitung: `INSTALL.txt` im Paket.
+
+Was die Anwendung für den Installer ausmacht, steht in `deploy/app.conf` (und optional `deploy/hooks.sh`);
+der Installer selbst kommt aus dem devkit ([scripts/devkit/README.md](scripts/devkit/README.md), „Installer“).
 
 ## dev.sh
 
