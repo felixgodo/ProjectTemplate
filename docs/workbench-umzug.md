@@ -108,3 +108,7 @@ felix-go.de, regiehub.de, scriptpress.de (+ gta.felix-go.de) per Hestia-Backup v
   CI-Runner-Pool, Deploy-Ziele, Aufräumen auf Prod.
 - 2026-12-08: Mail-Domains felix-go.de, regiehub.de, scriptpress.de, kompass-ruhr.felix-go.de auf Prod gelöscht (mit Ok
   des Users), vorher letzter Abgleich ohne neue Mails. Prod stellt Mails an diese Domains jetzt per MX an workbench zu.
+- 2026-12-08: gta.felix-go.de wird nicht mehr gebraucht (User): Web-Domain auf workbench gelöscht, scriptpress@gta6guide
+  gestoppt + disable, Aktivierung 42 freigegeben. DB felixoben_sp_gta6guide und /opt/scriptpress/sites/gta6guide bleiben
+  vorerst als Sicherung. Lizenzen: alte Prod-Aktivierungen (25,26,27,34,36) freigegeben, Programme auf workbench neu
+  aktiviert (FINGERPRINT_MISMATCH). MySQL wait_timeout 600 wie Prod.
