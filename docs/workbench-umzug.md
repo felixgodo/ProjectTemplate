@@ -123,3 +123,8 @@ felix-go.de, regiehub.de, scriptpress.de (+ gta.felix-go.de) per Hestia-Backup v
   Agent 2 läuft. Ziele für workbench neu angelegt (asa, licensehub, mysql-all, scriptpress-{chickenontour,felixgo,kompass,
   regiehub}, system inkl. Mail/Hestia); die alten Ziele beim Agenten server (2,3,4,5,11,15) sind abgeschaltet, ihre
   Snapshots bleiben dort. Testlauf scriptpress-felixgo ok. CI-Pool: workbench als Satellit aktiv (4 Plätze).
+- 2026-12-08: Prod aufgeräumt (User-Ok): Hestia-Web-Domains der umgezogenen Seiten, ihre DBs, Units (licensehub,
+  shitheadstar, asa-*, scriptpress@{felixgo,kompass,regiehub,chickenontour,gta6guide}), /opt-/etc-/var-Verzeichnisse,
+  /opt/asa, Benutzer licensehub/shitheadstar/ark, eigene Vorlagen, CLIs, Firewall 7777/udp + 8083 für workbench,
+  API_ALLOWED_IP, Access-Keys, Sicherung /root/workbench-sicherung-20261207. Bleibt: buonanotte, spot, doclif, calmguide,
+  Umami, /opt/scriptpress/bin. Backup-Ziel system von Prod ohne /opt/shitheadstar und /opt/asa/backups.
