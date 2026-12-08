@@ -119,3 +119,7 @@ felix-go.de, regiehub.de, scriptpress.de (+ gta.felix-go.de) per Hestia-Backup v
 - 2026-12-08: CI-Runner-Pool auf workbench als Satellit (6 Kerne/8 GB, 4 Plätze, Docker 29.10.1). Fehlt: Schlüssel
   `root@workbench runner-pool` auf Prod in authorized_keys (User). Hinweis: Hestia-Firewall-Änderungen löschen Docker-
   Regeln, danach `systemctl restart docker`.
+- 2026-12-08: Backup workbench aktiv: Sub-Account u694059-sub2 (extern erreichbar), Repo `sftp:storagebox:restic/workbench`,
+  Agent 2 läuft. Ziele für workbench neu angelegt (asa, licensehub, mysql-all, scriptpress-{chickenontour,felixgo,kompass,
+  regiehub}, system inkl. Mail/Hestia); die alten Ziele beim Agenten server (2,3,4,5,11,15) sind abgeschaltet, ihre
+  Snapshots bleiben dort. Testlauf scriptpress-felixgo ok. CI-Pool: workbench als Satellit aktiv (4 Plätze).
