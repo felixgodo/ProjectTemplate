@@ -105,4 +105,6 @@ felix-go.de, regiehub.de, scriptpress.de (+ gta.felix-go.de) per Hestia-Backup v
 - Läuft: felix-go.de, gta, kompass-ruhr, regiehub.de, license, shithead, ark (+ASA), scriptpress.de,
   kriegsdienstverweigerer.com, Mail der vier Domains.
 - Offen: felix.chickenontour.de (DNS noch Strato → Prod, Dienst dort aktiv), PTR, SPF scriptpress.de,
-  Mail-Domains auf Prod entfernen (sonst stellt Prod lokal zu), CI-Runner-Pool, Deploy-Ziele, Aufräumen auf Prod.
+  CI-Runner-Pool, Deploy-Ziele, Aufräumen auf Prod.
+- 2026-12-08: Mail-Domains felix-go.de, regiehub.de, scriptpress.de, kompass-ruhr.felix-go.de auf Prod gelöscht (mit Ok
+  des Users), vorher letzter Abgleich ohne neue Mails. Prod stellt Mails an diese Domains jetzt per MX an workbench zu.
