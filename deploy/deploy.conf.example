@@ -9,3 +9,6 @@ SSH_PORT=
 DOMAIN=app.example.org
 # Nur auf HestiaCP-Servern: Benutzer, dem die Web-Domain gehört
 HESTIA_USER=
+# Weitere Optionen für setup.sh install, z.B. ein Rechner ohne Domain beim Kunden:
+#   INSTALL_ARGS="--standalone --hostname app"
+INSTALL_ARGS=
