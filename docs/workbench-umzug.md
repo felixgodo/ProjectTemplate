@@ -112,3 +112,10 @@ felix-go.de, regiehub.de, scriptpress.de (+ gta.felix-go.de) per Hestia-Backup v
   gestoppt + disable, Aktivierung 42 freigegeben. DB felixoben_sp_gta6guide und /opt/scriptpress/sites/gta6guide bleiben
   vorerst als Sicherung. Lizenzen: alte Prod-Aktivierungen (25,26,27,34,36) freigegeben, Programme auf workbench neu
   aktiviert (FINGERPRINT_MISMATCH). MySQL wait_timeout 600 wie Prod.
+- 2026-12-08: Backups. Prod-Agent zeigte auf LicenseHub 127.0.0.1:8090, jetzt `LH_URL=https://license.felix-go.de`
+  (Token gültig). Agent `workbench` (id 2) in LicenseHub angelegt, restic + backup-agent installiert, Repo
+  `restic/workbench`. Fehlt: Storage-Box-Freigabe für `/root/.ssh/storagebox_workbench.pub` (User), danach restic init,
+  Dienst starten, Ziele 2,3,4,5,11,15 auf Agent 2 + system/mysql-all für workbench.
+- 2026-12-08: CI-Runner-Pool auf workbench als Satellit (6 Kerne/8 GB, 4 Plätze, Docker 29.10.1). Fehlt: Schlüssel
+  `root@workbench runner-pool` auf Prod in authorized_keys (User). Hinweis: Hestia-Firewall-Änderungen löschen Docker-
+  Regeln, danach `systemctl restart docker`.
