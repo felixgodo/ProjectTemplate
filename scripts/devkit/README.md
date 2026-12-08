@@ -18,10 +18,11 @@ scripts/devkit/
   lib/proc.sh       port_pid, require_free_port, http_ok, wait_for · foreground start
   lib/version.sh    read, check, bump and set the version everywhere
   lib/infra.sh      choose Java, npm dependencies, local Maven artifacts, docker compose
-  lib/pack.sh       checksums, VERSION file, zip · generic release
+  lib/pack.sh       checksums, VERSION file, zip · generic release, installation package
   lib/remote.sh     SSH (one connection, login by key or once by password;
                     DK_SSH_CTL is exported, scripts called from it reuse it),
                     upload with checksum · generic deploy
+  installer/        setup.sh (runs on the target machine) and INSTALL.txt for the package – see "Installer"
 ```
 
 ## dev.project.sh
@@ -42,8 +43,8 @@ scripts/devkit/
 | `VERSION_POM_MODE` | `mvn` (versions:set) or `awk` (rewrite POMs directly, without running Maven) |
 | `VERSION_NPM` | directories with `package.json` / `package-lock.json` |
 | `VERSION_FILES` | plain `VERSION` files |
-| `DK_STD_RELEASE=1` | generic release; needs `RELEASE_JAR`, `RELEASE_WEB`, optionally `RELEASE_FILES`, `RELEASE_DIR` |
-| `DK_STD_DEPLOY=1` | generic deploy; target from `deploy/deploy.conf` |
+| `DK_STD_RELEASE=1` | generic release; needs `RELEASE_JAR`, `RELEASE_WEB` (not with `WEB=proxy`), optionally `RELEASE_FILES`, `RELEASE_DIR`, `RELEASE_TARGZ=1` (also a .tar.gz) |
+| `DK_STD_DEPLOY=1` | generic deploy; target from `deploy/deploy.conf` (`HOST`, `SSH_PORT`, `DOMAIN`, `HESTIA_USER`, `INSTALL_ARGS`) |
 
 ### Services
 
@@ -89,6 +90,68 @@ instead of silently ignoring it.
 dk_command reset-db "" "discard local database"
 cmd_reset_db() { … }
 ```
+
+## Installer
+
+If `deploy/` contains an `app.conf`, `./dev.sh release` builds an **installation package** with the shared
+installer `scripts/devkit/installer/setup.sh`. The same package serves your own server (`./dev.sh deploy`)
+and machines at a customer site (copy the package, `sudo ./setup.sh install --standalone`). Improvements
+to the installer reach every project with `self-update`; the project only describes itself.
+
+```
+deploy/
+  app.conf                 what the application is (required)
+  hooks.sh                 own steps (optional)
+  conf/<app>.env.example   env file template: CHANGE_ME = must be filled in, @GENERATE@ = random secret
+  conf/…                   optional: <app>.service, hestia/<app>.tpl|.stpl, backup-target.json replace the generated ones
+  INSTALL.notes.txt        optional: appended to INSTALL.txt in the package
+  deploy.conf.example      target for ./dev.sh deploy (not packaged)
+```
+
+Install modes (`setup.sh help` lists all commands):
+
+| Call | For | What setup.sh sets up |
+|---|---|---|
+| `install --domain <fqdn>` | server with nginx | nginx site (HTTP; TLS via certbot), MariaDB if needed |
+| `install --domain <fqdn> --hestia-user <u>` | server with HestiaCP | the domain's nginx template, database via Hestia |
+| `install --standalone [--hostname h]` | customer machine | nginx and MariaDB, HTTPS with a self-signed (or `--cert/--key`) certificate, firewall, SELinux |
+| `install --no-web` | behind your own proxy | only the service on 127.0.0.1 |
+
+Always: system user, Java (the newest ≥ `JAVA_MIN`), `/opt/<app>/releases/<version>` with `current`,
+`/etc/<app>/<app>.env` (0600), systemd service, command `<app>` (`status`, `logs`, `config`, `restart`,
+`update <package.zip>`, `rollback`, `backup`, `uninstall [--purge]`). After every start the installer
+checks `HEALTH_PATH`; unless exactly the new version answers, the previous one runs again. New keys
+from the env template are added on update. Package managers: apt, dnf/yum, zypper, pacman. Linux with systemd only.
+
+`app.conf` (defaults in parentheses):
+
+| Variable | Meaning |
+|---|---|
+| `APP` | short name = `PROJECT_SLUG`: user, service, `/opt/<app>`, command (required) |
+| `APP_NAME` | display name |
+| `FIRST_PORT` (8100), `PORT_KEY` (`SERVER_PORT`) | application port on 127.0.0.1: the first free one from `FIRST_PORT` |
+| `BASE_URL_KEY` (`APP_BASE_URL`) | env variable for the public address; empty: none |
+| `JAVA_MIN` (17), `JAVA_OPTS_DEFAULT` (`-Xmx384m`), `SPRING_PROFILES` (`prod`), `JAR_ARGS` | JVM start |
+| `HEALTH_PATH` (`/api/version`), `HEALTH_VERSION` (1), `HEALTH_TIMEOUT` (180) | check after start; 1: the answer must contain `"version":"<v>"` |
+| `WEB` (`static`) | `static`: nginx serves `public_html` (`RELEASE_WEB`), `PROXY_PATHS` (`/api/`) go to the application · `proxy`: everything goes to the application |
+| `PROXY_BUFFERING` (`on`), `PROXY_TIMEOUT` (`120s`), `MAX_BODY` (`20m`) | nginx; `off` for server-sent events |
+| `DATABASE` (`mariadb`), `DB_NAME`, `DB_URL_KEY`/`DB_USER_KEY`/`DB_PASSWORD_KEY`, `DB_URL_PARAMS` | create the database while the password is `CHANGE_ME`; `none`: no database |
+| `PACKAGES`, `PACKAGES_APT`/`_DNF`/`_ZYPPER`/`_PACMAN` | extra packages, `a\|b` = alternatives |
+| `NEEDS_DOCKER` (0) | install and start Docker (for companion services from `hooks.sh`) |
+| `DATA_DIRS` (`data`) | directories under `/opt/<app>` owned by the system user that survive updates |
+| `SERVICE_AFTER`, `FIREWALL_EXTRA`, `KEEP_RELEASES` (5) | extra systemd dependencies, firewall openings (standalone), kept versions |
+
+`hooks.sh` – functions, all optional; available helpers include `env_get`, `env_set`, `step`, `info`,
+`warn`, `die`, `random_secret`, `$ENV_FILE`, `$BASE`, `$MODE`:
+
+| Hook | When |
+|---|---|
+| `app_prepare install\|update` | after env file and database, before the start – e.g. companion containers, directories |
+| `app_installed` | after a successful first install – e.g. show credentials |
+| `app_status` | extra lines for `<app> status` |
+| `app_uninstall 0\|1` | on removal (1 = `--purge`) |
+
+Projects with their own `deploy/setup.sh` (no `app.conf`) are packaged as before.
 
 ## Version rules
 

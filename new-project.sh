@@ -89,7 +89,7 @@ for base in backend/src/main/java backend/src/test/java; do
   rmdir "$DIR/$base/.new"
 done
 
-# Dateien, die den Projektnamen tragen (deploy/conf/projecttemplate.service …)
+# Dateien, die den Projektnamen tragen (deploy/conf/projecttemplate.env.example …)
 find "$DIR" -depth -name '*projecttemplate*' -not -path '*/scripts/devkit/*' | while IFS= read -r f; do
   mv "$f" "$(dirname "$f")/$(basename "$f" | sed "s/projecttemplate/$SLUG/g")"
 done
@@ -110,12 +110,12 @@ done
 # Ports nur dort, wo sie wirklich stehen (nicht in package-lock.json: dort sind es Prüfsummen)
 export NP_BP="$BACKEND_PORT" NP_FP="$FRONTEND_PORT" NP_DP="$DB_PORT"
 for f in dev.project.sh docker-compose.yml frontend/vite.config.ts backend/src/main/resources/application.yml \
-         "deploy/conf/$SLUG.env.example" deploy/setup.sh README.md; do
+         "deploy/conf/$SLUG.env.example" deploy/app.conf README.md; do
   [ -f "$DIR/$f" ] || continue
   perl -pi -e 's/\b8100\b/$ENV{NP_BP}/g; s/\b5200\b/$ENV{NP_FP}/g; s/\b3310\b/$ENV{NP_DP}/g' "$DIR/$f"
 done
 
-chmod +x "$DIR/dev.sh" "$DIR/deploy/setup.sh"
+chmod +x "$DIR/dev.sh"
 
 if [ "$GIT" = 1 ] && command -v git >/dev/null 2>&1; then
   git -C "$DIR" init -q
