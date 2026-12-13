@@ -38,7 +38,7 @@ in parallel – and you watch and steer it all from one dashboard.**
 | | |
 |---|---|
 | 🧱 **App skeleton** | Spring Boot 3.5 (Java 17, JPA, Flyway, Actuator) · React 19 + Vite + TypeScript + Tailwind 4 · MariaDB via Docker Compose |
-| 🚀 **Release & deploy** | `./dev.sh release` builds the package, `./dev.sh deploy` ships it – with health check, `--rollback` and backups |
+| 🚀 **Release & deploy** | `./dev.sh release` builds the package, `./dev.sh deploy` ships it – with health check, `--rollback` and backups. The same package also installs at a customer site (`setup.sh install --standalone`) |
 | 🔁 **devkit** | identical tooling in all your projects, rolled out with one command |
 | 🤖 **beadskit** *(optional)* | parallel Claude Code workers on a [beads](https://github.com/gastownhall/beads) queue, roles *search → fix → verify → regress* |
 | 🖥️ **Leitstand** | browser dashboard for all projects: decisions, workers, kanban board, PRs, system, CI, tokens |
@@ -197,7 +197,7 @@ pom.xml                                       parent: version, Node version, plu
 backend/                                      Spring Boot – /api/ping, /api/version, example /api/notes
 frontend/                                     React + Vite, proxy /api → backend
 docker-compose.yml                            MariaDB for development
-deploy/                                       setup.sh and templates for the release package
+deploy/                                       app.conf and templates for the installation package (installer in devkit)
 scripts/beadskit/                             parallel Claude workers + Leitstand (optional per project)
 scripts/remote/                               second machine (Linux box): setup, pc command
 new-project.sh · devkit-sync.sh · beadskit-sync.sh · leitstand.sh   template only

@@ -1,0 +1,47 @@
+@APP_NAME@ @VERSION@ – Installation
+====================================
+
+Voraussetzungen
+  Linux mit systemd (Debian/Ubuntu, Fedora/RHEL/Rocky/Alma, openSUSE oder Arch), root-Rechte (sudo),
+  Internetzugang für die Pakete. Java, MariaDB, nginx und alles Weitere installiert setup.sh selbst.
+
+Auspacken
+  unzip @PACKAGE@.zip        (ohne unzip: tar -xzf @PACKAGE@.tar.gz, falls mitgeliefert)
+  cd @PACKAGE@
+
+Installieren – eine der drei Arten
+  1. Eigener Rechner im Netz, z.B. beim Kunden (HTTPS mit selbst signiertem Zertifikat):
+       sudo ./setup.sh install --standalone --hostname @APP@
+     Eigenes Zertifikat:   ... --cert server.crt --key server.key
+     Andere Ports:         ... --http-port 8080 --https-port 8443
+
+  2. Server mit Domain (nginx-Site; TLS danach mit certbot --nginx -d <domain>):
+       sudo ./setup.sh install --domain @APP@.example.org
+
+  3. Server mit HestiaCP (Web-Domain mit Let's-Encrypt-SSL vorher in HestiaCP anlegen):
+       sudo ./setup.sh install --domain @APP@.example.org --hestia-user admin
+
+  Meldet setup.sh fehlende Werte (Exit-Code 2), diese in /etc/@APP@/@APP@.env eintragen und denselben
+  Befehl erneut ausführen. Die Installation lässt sich gefahrlos wiederholen.
+
+Betrieb
+  @APP@ status              Version, Dienst, Adresse, Speicher
+  @APP@ logs                Log mitlesen (Strg+C beendet)
+  @APP@ restart             neu starten, z.B. nach Änderungen in /etc/@APP@/@APP@.env
+  @APP@ config              Konfiguration anzeigen (Geheimnisse maskiert)
+
+Update
+  Neues Paket auf den Rechner kopieren, dann:
+    sudo @APP@ update @APP@-<version>.zip
+  Die neue Version wird gestartet und geprüft; antwortet sie nicht, läuft automatisch wieder die alte.
+  Von Hand zurück:  sudo @APP@ rollback
+
+Entfernen
+  sudo @APP@ uninstall              Programm entfernen, Daten und Datenbank bleiben
+  sudo @APP@ uninstall --purge      alles entfernen, auch Daten und Datenbank
+
+Ablage
+  /opt/@APP@/          Programm (releases/, current) und Daten
+  /etc/@APP@/          Konfiguration (@APP@.env, 0600) und Zertifikat (tls/)
+  journalctl -u @APP@  Log
+@APP_INSTALL_NOTES@

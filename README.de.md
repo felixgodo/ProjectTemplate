@@ -38,7 +38,7 @@ prüft und mergt – und du alles in einem Leitstand verfolgst und steuerst.**
 | | |
 |---|---|
 | 🧱 **App-Gerüst** | Spring Boot 3.5 (Java 17, JPA, Flyway, Actuator) · React 19 + Vite + TypeScript + Tailwind 4 · MariaDB per Docker Compose |
-| 🚀 **Release & Deploy** | `./dev.sh release` baut das Paket, `./dev.sh deploy` bringt es auf den Server – mit Health-Check, `--rollback` und Backups |
+| 🚀 **Release & Deploy** | `./dev.sh release` baut das Paket, `./dev.sh deploy` bringt es auf den Server – mit Health-Check, `--rollback` und Backups. Dasselbe Paket installiert sich auch beim Kunden (`setup.sh install --standalone`) |
 | 🔁 **devkit** | identische Werkzeuge in allen Projekten, mit einem Befehl verteilt |
 | 🤖 **beadskit** *(optional)* | parallele Claude-Code-Worker über eine [beads](https://github.com/gastownhall/beads)-Warteschlange, Rollen *search → fix → verify → regress* |
 | 🖥️ **Leitstand** | Browser-Dashboard für alle Projekte: Entscheidungen, Worker, Kanban-Board, PRs, System, CI, Tokens |
@@ -196,7 +196,7 @@ pom.xml                                       Parent: Version, Node-Version, Plu
 backend/                                      Spring Boot – /api/ping, /api/version, Beispiel /api/notes
 frontend/                                     React + Vite, Proxy /api → Backend
 docker-compose.yml                            MariaDB für die Entwicklung
-deploy/                                       setup.sh und Vorlagen fürs Release-Paket
+deploy/                                       app.conf und Vorlagen fürs Installationspaket (Installer im devkit)
 scripts/beadskit/                             parallele Claude-Worker + Leitstand (optional je Projekt)
 scripts/remote/                               zweiter Rechner (Linux-PC): Einrichtung, pc-Befehl
 new-project.sh · devkit-sync.sh · beadskit-sync.sh · leitstand.sh   nur im Template

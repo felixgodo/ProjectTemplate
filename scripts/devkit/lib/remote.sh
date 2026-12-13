@@ -111,9 +111,10 @@ dk_remote_upload() {
 #   SSH_PORT=              nur wenn nicht in ~/.ssh/config
 #   DOMAIN=app.example.org
 #   HESTIA_USER=admin      nur auf HestiaCP-Servern
+#   INSTALL_ARGS=          weitere Optionen für setup.sh install, z.B. "--standalone --hostname app"
 
 dk_std_deploy() {
-  local conf="$ROOT/deploy/deploy.conf" HOST="" SSH_PORT="" DOMAIN="" HESTIA_USER=""
+  local conf="$ROOT/deploy/deploy.conf" HOST="" SSH_PORT="" DOMAIN="" HESTIA_USER="" INSTALL_ARGS=""
   local base="/opt/$PROJECT_SLUG" version zip name state tmp rc=0 args mode=update
   [ "${#DK_REST[@]}" -eq 0 ] || die "Unbekanntes Argument für deploy: ${DK_REST[0]}"
   # shellcheck source=/dev/null
@@ -152,6 +153,7 @@ dk_std_deploy() {
     *) die "Auf '$HOST' ist $PROJECT_NAME noch nicht eingerichtet.
     Erstinstallation:  ./dev.sh deploy --install --domain <fqdn>" ;;
   esac
+  case " $INSTALL_ARGS " in *" --standalone "*) [ -n "$DOMAIN" ] || DOMAIN="-" ;; esac
   [ "$mode" = update ] || [ -n "$DOMAIN" ] || die "Für die Erstinstallation --domain <fqdn> angeben (oder DOMAIN in deploy/deploy.conf)."
 
   zip="$(dk_release_zip "$version")"
@@ -167,8 +169,10 @@ dk_std_deploy() {
 
   args="$mode"
   if [ "$mode" = install ]; then
-    args="$args --domain $(dk_q "$DOMAIN")"
+    [ "$DOMAIN" = - ] || args="$args --domain $(dk_q "$DOMAIN")"
     [ -z "$HESTIA_USER" ] || args="$args --hestia-user $(dk_q "$HESTIA_USER")"
+    # shellcheck disable=SC2086
+    [ -z "$INSTALL_ARGS" ] || args="$args $(dk_q $INSTALL_ARGS)"
   fi
 
   if [ "$DK_OPT_DRY_RUN" = 1 ]; then
