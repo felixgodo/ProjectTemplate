@@ -51,6 +51,7 @@ MEM=${RUNNER_MEM:-6g}
 IDLE=${RUNNER_POOL_IDLE:-600}
 CI_CPUS=${RUNNER_CI_CPUS:-4}
 CI_MEM=${RUNNER_CI_MEM:-24G}
+DB_MEM=2g # je CI-Datenbank, samt ihrer Daten im RAM
 SLICE=beadskit-ci.slice
 VERSION=$RUNNER_VERSION
 # shellcheck disable=SC2034  # in lib.sh verwendet
@@ -175,15 +176,20 @@ EOF
 
 # CI-Datenbank $1 (mysql|mariadb) in Version $2 im Netz beadskit-ci (Host $1, Daten im RAM,
 # root-Passwort ci); ohne Version wird sie entfernt. $3 = Variable für das root-Passwort im Image.
+# Die Daten im tmpfs zählen gegen --memory: Mit 1g beendete der Kernel MySQL mitten im Testlauf. Das
+# Binärlog (bei MySQL 8 an) wüchse dort bis zum Neustart. Das Label trägt Version und Optionen,
+# damit setup den Container auch bei geänderten Optionen neu anlegt.
 db_script() {
   if [ -n "$2" ]; then
+    run="--cpus 1 --cpu-shares 128 --memory $DB_MEM --tmpfs /var/lib/mysql"
+    args="--innodb-buffer-pool-size=256M --max-connections=200 --skip-log-bin"
     cat <<EOF
-if [ "\$(docker inspect -f '{{.Config.Image}}' beadskit-ci-$1 2>/dev/null || true)" != $1:$2 ]; then
+if [ "\$(docker inspect -f '{{index .Config.Labels "beadskit.db"}}' beadskit-ci-$1 2>/dev/null || true)" != "$1:$2 $run $args" ]; then
   docker rm -f beadskit-ci-$1 >/dev/null 2>&1 || true
   docker run -d --name beadskit-ci-$1 --restart unless-stopped --network beadskit-ci --network-alias $1 \\
-    --cgroup-parent $SLICE --cpus 1 --cpu-shares 128 --memory 1g --tmpfs /var/lib/mysql \\
+    --label "beadskit.db=$1:$2 $run $args" --cgroup-parent $SLICE $run \\
     --security-opt no-new-privileges:true -e $3=ci $1:$2 \\
-    --innodb-buffer-pool-size=256M --max-connections=200 >/dev/null
+    $args >/dev/null
 fi
 EOF
   else
