@@ -167,8 +167,9 @@ switch the workflows: an older service starts runners without the label, and the
   (`RUNNER_CI_CPUS` cores, `RUNNER_CI_MEM`) and low CPU and IO weight.
 - Each slot has volumes for `_work/_tool` and `~/.cache`.
 - The CI MySQL (host `mysql`) runs as soon as a project sets `RUNNER_MYSQL`, the CI MariaDB (host
-  `mariadb`) with `RUNNER_MARIADB`. Both keep their data in RAM (root password `ci`); tests create
-  their own database per run. Pool runners have no Docker, so Testcontainers does not work there.
+  `mariadb`) with `RUNNER_MARIADB`. Both keep their data in RAM (root password `ci`), which counts
+  towards their 2 GB limit, and write no binary log; tests create their own database per run.
+  `setup` recreates them when version or options change – only while no job is running. Pool runners have no Docker, so Testcontainers does not work there.
 - Commands: `scripts/beadskit/ci/runner-pool setup|set-token|status|size <n>|start|stop|logs|remove`,
   plus `start|stop mysql|mariadb`.
 - Per project (label): `runner-pool limit <label> <1–8|off>` limits the project's concurrent

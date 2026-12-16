@@ -157,8 +157,9 @@ sich vorziehen. Erst `runner-pool setup` (Dienst ab 1.7.0), dann die Workflows u
   (`RUNNER_CI_CPUS` Kerne, `RUNNER_CI_MEM`) und niedrigem CPU- und IO-Gewicht.
 - Je Platz gibt es Volumes für `_work/_tool` und `~/.cache`.
 - Die CI-MySQL (Host `mysql`) läuft, sobald ein Projekt `RUNNER_MYSQL` setzt, die CI-MariaDB (Host
-  `mariadb`) bei `RUNNER_MARIADB`. Beide halten ihre Daten im RAM (root-Passwort `ci`), Tests legen
-  sich je Lauf eine eigene Datenbank an. Pool-Runner haben kein Docker, Testcontainers geht dort nicht.
+  `mariadb`) bei `RUNNER_MARIADB`. Beide halten ihre Daten im RAM (root-Passwort `ci`), die zählen
+  zu ihrer Grenze von 2 GB, und schreiben kein Binärlog. Tests legen sich je Lauf eine eigene
+  Datenbank an. `setup` legt sie bei neuer Version oder neuen Optionen neu an – nur, wenn kein Job läuft. Pool-Runner haben kein Docker, Testcontainers geht dort nicht.
 - Befehle: `scripts/beadskit/ci/runner-pool setup|set-token|status|size <n>|start|stop|logs|remove`,
   dazu `start|stop mysql|mariadb`.
 - Je Projekt (Label): `runner-pool limit <label> <1–8|off>` begrenzt die gleichzeitigen Runner des

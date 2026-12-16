@@ -280,6 +280,22 @@ test('setup: CI-MariaDB, sobald ein Projekt RUNNER_MARIADB setzt, neben der MySQ
   assert.match(setupDry([{ slug: 'a', repo: 'o/a', mariadb: '11;x' }]).stderr, /RUNNER_MARIADB ungültig/);
 });
 
+test('setup: CI-Datenbank hat Platz für ihre Daten im RAM, kein Binärlog, und wird bei neuen Optionen neu angelegt', () => {
+  const { stdout } = setupDry([{ slug: 'a', repo: 'o/a', mysql: '8.0', mariadb: '11' }]);
+  for (const db of ['mysql:8.0', 'mariadb:11']) {
+    const name = `beadskit-ci-${db.split(':')[0]}`;
+    const want = stdout.match(new RegExp(`inspect -f '([^']+)' ${name} [^\\n]*!= "([^"]+)" \\]`));
+    assert.equal(want?.[1], '{{index .Config.Labels "beadskit.db"}}');
+    assert.ok(want[2].startsWith(`${db} `), 'neue Version, neues Label');
+    const run = stdout.slice(stdout.indexOf(`--name ${name} `)).split('>/dev/null')[0];
+    assert.ok(run.includes(`--label "beadskit.db=${want[2]}"`), 'gesetztes = verglichenes Label');
+    // Jede Option steht im Label und im Aufruf, sonst bliebe eine Änderung auf laufenden Rechnern liegen
+    const plain = run.replace(/--label "[^"]+"/, '');
+    for (const opt of want[2].split(' ').slice(1)) assert.ok(plain.includes(opt), opt);
+    assert.match(plain, /--memory 2g [\s\S]*--skip-log-bin/);
+  }
+});
+
 test('plan: Grenze je Projekt zählt laufende und freie Container, andere Projekte nutzen die Plätze', () => {
   const p = plan({ ...base, limits: { a: { max: 1 } }, queued: [
     job('o/a', 'a', '1'), job('o/a', 'a', '2'), job('o/a', 'a', '3'), job('o/b', 'b', '4'),
