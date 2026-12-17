@@ -871,3 +871,66 @@ test('iTerm: send und press Enter schicken CR, nicht das LF von write text', () 
   assert.match(press, /if k is "Enter" then[^\n]*\n(?:[^\n]*--[^\n]*\n)?\s*tell s to write text \(ASCII character 13\) newline no/);
   assert.doesNotMatch(press, /write text ""/);
 });
+
+test('start setzt veraltete Worktrees auf origin/main, fremde Arbeit bleibt; drain-check warnt', () => {
+  const r = join(dir, 'wtrepo');
+  const commit = (cwd, msg, date) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', msg],
+    { env: { ...process.env, ...(date ? { GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date } : {}) } });
+  mkdirSync(join(r, 'scripts/beadskit'), { recursive: true });
+  copyFileSync(script, join(r, 'scripts/beadskit/workers'));
+  writeFileSync(join(r, 'beads.project.sh'), PROJECT);
+  execFileSync('git', ['init', '-q', '-b', 'main', r]);
+  git(r, 'add', '.');
+  commit(r, 'init');
+  const origin = join(dir, 'wtorigin.git');
+  execFileSync('git', ['clone', '-q', '--bare', r, origin]);
+  git(r, 'remote', 'add', 'origin', origin);
+  git(r, 'fetch', '-q', 'origin');
+  const wt = (n) => join(r, '.claude/worktrees', n);
+  const head = (n) => git(wt(n), 'rev-parse', 'HEAD').trim();
+  git(r, 'worktree', 'add', '-q', '--detach', wt('fix-1'));
+  git(r, 'worktree', 'add', '-q', '-b', 'worktree-fix-2', wt('fix-2'));
+  git(r, 'worktree', 'add', '-q', '-b', 'fix/eigenes', wt('fix-3'));
+  git(r, 'worktree', 'add', '-q', '--detach', wt('fix-4'));
+  git(r, 'worktree', 'add', '-q', '--detach', wt('fix-5'));
+  const old = head('fix-1');
+  writeFileSync(join(wt('fix-4'), 'beads.project.sh'), `${PROJECT}# geändert\n`);
+  commit(wt('fix-5'), 'eigener Commit');
+  const own = head('fix-5');
+  // Neuer Stand nur auf origin, zwei Stunden alt: start muss ihn selbst holen
+  const other = join(dir, 'wtother');
+  execFileSync('git', ['clone', '-q', origin, other]);
+  commit(other, 'neu', new Date(Date.now() - 2 * 3600e3).toISOString());
+  git(other, 'push', '-q', 'origin', 'HEAD:main');
+  const fresh = git(other, 'rev-parse', 'HEAD').trim();
+
+  const agents = join(dir, 'wt-agents.json');
+  writeFileSync(agents, '[]');
+  const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, FAKE_AGENTS: agents, FAKE_LOG: join(dir, 'wt-log'),
+    BEADSKIT_HOME: join(dir, 'wt-home') };
+  const call = (cwd, ...a) => spawnSync(join(r, 'scripts/beadskit/workers'), a, { cwd, encoding: 'utf8', env });
+
+  const dry = call(r, 'start', 'fix=5', 'search=0', 'verify=0', '--bg', '--dry-run');
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.equal(head('fix-1'), old, '--dry-run ändert nichts');
+
+  const res = call(r, 'start', 'fix=5', 'search=0', 'verify=0', '--bg');
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(head('fix-1'), fresh);
+  assert.equal(head('fix-2'), fresh);
+  assert.deepEqual([head('fix-3'), head('fix-4'), head('fix-5')], [old, old, own]);
+  assert.match(readFileSync(join(wt('fix-4'), 'beads.project.sh'), 'utf8'), /# geändert/);
+  assert.match(res.stderr, /fix-3 .*steht auf fix\/eigenes/);
+  assert.match(res.stderr, /fix-4 .*nicht committete Änderungen/);
+  assert.match(res.stderr, /fix-5 .*eigene Commits/);
+
+  const ok = call(wt('fix-1'), 'drain-check', 'fix');
+  assert.equal(ok.stdout, 'kein Drain\n');
+  assert.equal(ok.stderr, '');
+  git(wt('fix-1'), 'switch', '-q', '--detach', old);
+  const warn = call(wt('fix-1'), 'drain-check', 'fix');
+  assert.equal(warn.status, 0);
+  assert.equal(warn.stdout, 'kein Drain\n');
+  assert.match(warn.stderr, /Worktree veraltet/);
+  assert.equal(call(wt('fix-3'), 'drain-check', 'fix').stderr, '', 'eigener Branch: keine Warnung');
+});

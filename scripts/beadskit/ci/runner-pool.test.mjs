@@ -293,6 +293,7 @@ test('setup: CI-Datenbank hat Platz für ihre Daten im RAM, kein Binärlog, und 
     const plain = run.replace(/--label "[^"]+"/, '');
     for (const opt of want[2].split(' ').slice(1)) assert.ok(plain.includes(opt), opt);
     assert.match(plain, /--memory 2g [\s\S]*--skip-log-bin/);
+    assert.match(plain, /--cpus 2 --cpu-shares 1024 /); // sonst warten die DB-Tests aller Jobs auf die Datenbank
   }
 });
 

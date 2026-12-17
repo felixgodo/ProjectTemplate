@@ -178,10 +178,11 @@ EOF
 # root-Passwort ci); ohne Version wird sie entfernt. $3 = Variable für das root-Passwort im Image.
 # Die Daten im tmpfs zählen gegen --memory: Mit 1g beendete der Kernel MySQL mitten im Testlauf. Das
 # Binärlog (bei MySQL 8 an) wüchse dort bis zum Neustart. Das Label trägt Version und Optionen,
-# damit setup den Container auch bei geänderten Optionen neu anlegt.
+# damit setup den Container auch bei geänderten Optionen neu anlegt. --cpu-shares zählt nur innerhalb der
+# CI-Slice (der Host behält Vorrang): Mit 128 wartete jeder Job mit DB-Tests auf die ausgehungerte Datenbank.
 db_script() {
   if [ -n "$2" ]; then
-    run="--cpus 1 --cpu-shares 128 --memory $DB_MEM --tmpfs /var/lib/mysql"
+    run="--cpus 2 --cpu-shares 1024 --memory $DB_MEM --tmpfs /var/lib/mysql"
     args="--innodb-buffer-pool-size=256M --max-connections=200 --skip-log-bin"
     cat <<EOF
 if [ "\$(docker inspect -f '{{index .Config.Labels "beadskit.db"}}' beadskit-ci-$1 2>/dev/null || true)" != "$1:$2 $run $args" ]; then
