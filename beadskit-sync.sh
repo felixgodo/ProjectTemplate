@@ -42,6 +42,18 @@ done
 need rsync
 
 same() { diff -rq "$KIT" "$1/scripts/beadskit" >/dev/null 2>&1; }
+# Grund, warum --apply ein Projekt nicht anfassen darf (leer = darf): --apply schreibt in den Checkout, der dort
+# gerade liegt. Steht er auf einem fremden Branch oder sind Dateien geändert, landete das Kit in fremder Arbeit.
+blocked() {
+  local dir="$1" base cur
+  git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || return 0
+  # shellcheck disable=SC1091 # Projektdatei, zur Laufzeit gelesen
+  base="$(BK_BASE=main; . "$dir/beads.project.sh" >/dev/null 2>&1; printf '%s' "$BK_BASE")"
+  cur="$(git -C "$dir" symbolic-ref --short -q HEAD || echo 'detached HEAD')"
+  if [ "$cur" != "$base" ]; then echo "steht auf $cur statt $base"
+  elif [ -n "$(git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null)" ]; then echo "hat nicht committete Änderungen"
+  fi
+}
 install_kit() { mkdir -p "$1/scripts"; rsync -a --delete "$KIT/" "$1/scripts/beadskit/"; }
 
 # Vorlage nach Ziel kopieren und Platzhalter ersetzen; vorhandenes Ziel bleibt.
@@ -92,7 +104,7 @@ if [ "$ADOPT" = 1 ]; then
   exit 0
 fi
 
-rc=0
+rc=0 skipped=0
 printf '%sbeadskit %s%s\n\n' "$C_BOLD" "$BK_VER" "$C_RESET"
 while IFS= read -r line; do
   case "$line" in ''|'#'*) continue ;; esac
@@ -106,6 +118,9 @@ while IFS= read -r line; do
   [ ! -f "$dir/scripts/beadskit/VERSION" ] || theirs="$(tr -d '[:space:]' <"$dir/scripts/beadskit/VERSION")"
   if same "$dir"; then
     printf '  %-16s %saktuell%s        %s\n' "$name" "$C_GREEN" "$C_RESET" "$theirs"
+  elif [ "$APPLY" = 1 ] && why="$(blocked "$dir")" && [ -n "$why" ]; then
+    printf '  %-16s %sübersprungen%s    %s\n' "$name" "$C_YELLOW" "$C_RESET" "$why"
+    rc=1 skipped=1
   elif [ "$APPLY" = 1 ]; then
     install_kit "$dir"
     printf '  %-16s %sübernommen%s     %s → %s\n' "$name" "$C_GREEN" "$C_RESET" "$theirs" "$BK_VER"
@@ -115,5 +130,6 @@ while IFS= read -r line; do
   fi
 done <"$LIST"
 
-[ "$rc" = 0 ] || printf '\nÜbernehmen mit:  ./beadskit-sync.sh --apply\n'
+[ "$skipped" = 0 ] || printf '\nÜbersprungene Projekte: dort auf den Ziel-Branch wechseln und aufräumen, dann erneut --apply.\n'
+[ "$rc" = 0 ] || [ "$APPLY" = 1 ] || printf '\nÜbernehmen mit:  ./beadskit-sync.sh --apply\n'
 exit "$rc"

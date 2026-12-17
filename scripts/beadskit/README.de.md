@@ -5,7 +5,8 @@
 Parallele Claude-Worker über eine [beads](https://github.com/gastownhall/beads)-Warteschlange und
 ein Leitstand für alle Projekte. In allen Projekten identisch; die Quelle liegt im
 `ProjectTemplate`. **Nicht im Projekt ändern** – im Template ändern, `scripts/beadskit/VERSION`
-hochzählen und mit `./beadskit-sync.sh --apply` verteilen.
+hochzählen und mit `./beadskit-sync.sh --apply` verteilen. Projekte, die nicht sauber auf ihrem
+Ziel-Branch stehen, überspringt `--apply`.
 
 ```
 beads.project.sh        im Projekt: Name, Slug, Ziel-Branch, Rollen, Workspaces, Module, Repos
@@ -15,6 +16,7 @@ scripts/beadskit/
                         (`defer --until`, Status deferred), die bd selbst liegen lässt
   on-host               Einstieg für Befehle per ssh vom anderen Rechner (PATH, Projektordner)
   workers               Worker starten/hinzufügen/auslaufen/stoppen/neu starten, Chat (send),
+                        setzt saubere Worktrees vor dem Start auf origin/<Basis>,
                         drain-check, repo-for, config (JSON für den Leitstand); Tests workers.test.mjs
   leitstand/            Web-Leitstand (inbox.mjs + inbox.html), Tests, Fernzugang (leitstand-remote),
                         host-agent.mjs (Worker dieses Rechners für den Leitstand auf dem anderen)

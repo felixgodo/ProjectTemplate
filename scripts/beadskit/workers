@@ -542,8 +542,31 @@ resolve_ws() {
 }
 
 # Startet einen Worker im Hintergrund oder merkt ihn in $queued fürs Terminal vor
+# Setzt den vorhandenen Worktree eines Workers vor dem Start auf origin/<Basis>: Eine Session, die ihren
+# Rundenstart auslässt, lädt sonst alte Skills. Nur sauber und mit detached HEAD oder auf dem Branch, den
+# `claude -w` anlegt, ohne eigene Commits; alles andere bleibt unberührt und wird gemeldet.
+refresh_worktree() {
+  wt=$WT_DIR/$1
+  [ -e "$wt/.git" ] || return 0
+  if [ -z "${fetched-}" ]; then
+    fetched=1
+    git -C "$ROOT" fetch -q origin "$BK_BASE" 2>/dev/null || echo "Hinweis: git fetch gescheitert, Worktrees bleiben beim letzten Stand von origin/$BK_BASE" >&2
+  fi
+  want=$(git -C "$ROOT" rev-parse -q --verify "origin/$BK_BASE^{commit}") || return 0
+  [ "$(git -C "$wt" rev-parse HEAD 2>/dev/null)" != "$want" ] || return 0
+  if [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then why="nicht committete Änderungen"
+  elif wb=$(git -C "$wt" symbolic-ref --short -q HEAD) && [ "$wb" != "worktree-$1" ]; then why="steht auf $wb"
+  elif ! git -C "$wt" merge-base --is-ancestor HEAD "$want" 2>/dev/null; then why="eigene Commits"
+  elif git -C "$wt" switch -q --detach "$want" 2>/dev/null; then
+    echo "$1: Worktree auf origin/$BK_BASE gesetzt"
+    return 0
+  else why="git switch gescheitert"; fi
+  echo "Hinweis: Worktree $1 ist veraltet und bleibt so ($why)" >&2
+}
+
 launch() {
   role=$1 name=$2
+  [ "$dry" = 1 ] || refresh_worktree "$name"
   prompt=$(prompt_for "$role")
   if [ "$term" != bg ]; then
     queued="$queued$role $name
@@ -873,6 +896,19 @@ cmd_drain_check() {
   else
     echo "kein Drain"
   fi
+  stale_hint
+}
+
+# Warnt auf stderr, wenn der eigene Worktree über eine Stunde hinter origin/<Basis> liegt (ohne fetch, die
+# Ausgabe auf stdout bleibt unverändert). Auf eigenem Branch ist das normal, deshalb nur bei detached HEAD.
+stale_hint() {
+  here=$(git rev-parse --show-toplevel 2>/dev/null) || return 0
+  case $here in "$WT_DIR"/*) ;; *) return 0 ;; esac
+  ! git -C "$here" symbolic-ref -q HEAD >/dev/null || return 0
+  first=$(git -C "$here" log --first-parent --reverse --format=%ct "HEAD..origin/$BK_BASE" 2>/dev/null | head -n 1)
+  [ -n "$first" ] || return 0
+  [ $(($(date +%s) - first)) -le 3600 ] ||
+    echo "Worktree veraltet: erst git fetch origin && git switch --detach origin/$BK_BASE, dann claimen" >&2
 }
 
 # Bricht ab, solange ein Worker nicht idle ist, mit Hinweis auf drain. --force übergeht die Prüfung.
@@ -1187,6 +1223,7 @@ cmd_restart() {
     echo "$target: Session beendet sich nicht (PID $pid), Terminal $tty prüfen" >&2
     exit 1
   fi
+  refresh_worktree "$target"
   term_write "$tty" "$cmd"
   echo "$target im Terminal $tty neu gestartet"
 }

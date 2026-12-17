@@ -7,7 +7,8 @@
 Parallel Claude workers fed by a [beads](https://github.com/gastownhall/beads) queue, plus a
 Leitstand (control room, a web dashboard) for all projects. Identical in every project; the source
 lives in `ProjectTemplate`. **Do not change it inside a project** – change it in the template, bump
-`scripts/beadskit/VERSION` and distribute it with `./beadskit-sync.sh --apply`.
+`scripts/beadskit/VERSION` and distribute it with `./beadskit-sync.sh --apply`. Projects that are not
+on a clean checkout of their base branch are skipped.
 
 ```
 beads.project.sh        in the project: name, slug, target branch, roles, workspaces, modules, repos
@@ -17,6 +18,7 @@ scripts/beadskit/
                         (`defer --until`, status deferred), which bd itself leaves lying
   on-host               entry point for commands via ssh from the other machine (PATH, project folder)
   workers               start/add/drain/stop/restart workers, chat (send),
+                        moves clean worktrees to origin/<base> before starting,
                         drain-check, repo-for, config (JSON for the Leitstand); tests workers.test.mjs
   leitstand/            web Leitstand (inbox.mjs + inbox.html), tests, remote access (leitstand-remote),
                         host-agent.mjs (this machine's workers for the Leitstand on the other one)
