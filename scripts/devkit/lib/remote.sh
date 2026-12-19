@@ -126,7 +126,8 @@ dk_std_deploy() {
 
   dk_remote_open "$HOST" "$SSH_PORT"
   trap dk_remote_close EXIT
-  state="$(dk_remote "if [ -x $base/bin/setup.sh ] && [ -e $base/current ]; then echo installed; else echo fresh; fi")"
+  # -f statt -x: ältere Installer legten setup.sh mit 0750 (nur root) ab, als normaler Benutzer wäre -x dann falsch
+  state="$(dk_remote "if [ -f $base/bin/setup.sh ] && [ -e $base/current ]; then echo installed; else echo fresh; fi")"
 
   case "$DK_OPT_ACTION" in
     status|rollback)
