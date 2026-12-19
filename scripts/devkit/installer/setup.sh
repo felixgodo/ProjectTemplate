@@ -904,9 +904,11 @@ pre_update_backup() {
 install_program() {
   mkdir -p "$BIN/conf"
   [ "$HERE" = "$BIN" ] && return 0
-  install -m 750 "$HERE/setup.sh" "$BIN/setup.sh.new" && mv -f "$BIN/setup.sh.new" "$BIN/setup.sh"
-  install -m 640 "$HERE/app.conf" "$BIN/app.conf"
-  if [ -f "$HERE/hooks.sh" ]; then install -m 640 "$HERE/hooks.sh" "$BIN/hooks.sh"; else rm -f "$BIN/hooks.sh"; fi
+  # Für alle lesbar: `<app> status|restart|…` ruft sich als normaler Benutzer selbst mit sudo auf und muss dafür
+  # starten und app.conf/hooks.sh lesen können. Geheimnisse stehen nur in der Env-Datei (0600).
+  install -m 755 "$HERE/setup.sh" "$BIN/setup.sh.new" && mv -f "$BIN/setup.sh.new" "$BIN/setup.sh"
+  install -m 644 "$HERE/app.conf" "$BIN/app.conf"
+  if [ -f "$HERE/hooks.sh" ]; then install -m 644 "$HERE/hooks.sh" "$BIN/hooks.sh"; else rm -f "$BIN/hooks.sh"; fi
   rm -rf "$BIN/conf.new"
   if [ -d "$HERE/conf" ]; then cp -R "$HERE/conf" "$BIN/conf.new"; else mkdir -p "$BIN/conf.new"; fi
   rm -rf "$BIN/conf"; mv "$BIN/conf.new" "$BIN/conf"
@@ -915,11 +917,27 @@ install_program() {
   write_backup_target
 }
 
+# Freie System-ID (UID und GID gleich) unterhalb von 999. useradd -r nimmt sonst die höchste freie, meist 999 –
+# dieselbe ID, unter der viele Container-Images laufen (mysql, mariadb, postgres, redis …). Deren Prozesse und
+# Dateien in Volumes erschienen dann auf dem Rechner als dieser Benutzer.
+free_system_id() {
+  local id
+  for id in $(seq 998 -1 100); do
+    getent passwd "$id" >/dev/null || getent group "$id" >/dev/null || { echo "$id"; return 0; }
+  done
+  return 1
+}
+
 create_user_and_dirs() {
-  local d
+  local d id
   if ! id "$APP" >/dev/null 2>&1; then
     step "Systembenutzer $APP"
-    useradd -r -s /usr/sbin/nologin -d "$BASE" -U "$APP" 2>/dev/null || useradd -r -s /sbin/nologin -d "$BASE" "$APP"
+    if id="$(free_system_id)" && ! getent group "$APP" >/dev/null && groupadd -r -g "$id" "$APP" 2>/dev/null; then
+      useradd -r -u "$id" -g "$APP" -s /usr/sbin/nologin -d "$BASE" "$APP" 2>/dev/null \
+        || useradd -r -u "$id" -g "$APP" -s /sbin/nologin -d "$BASE" "$APP"
+    else
+      useradd -r -s /usr/sbin/nologin -d "$BASE" -U "$APP" 2>/dev/null || useradd -r -s /sbin/nologin -d "$BASE" "$APP"
+    fi
   fi
   mkdir -p "$RELEASES" "$BIN" "$CONF_DIR"
   chmod 755 "$BASE" "$RELEASES"
