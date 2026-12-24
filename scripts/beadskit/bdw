@@ -22,4 +22,23 @@ if [ "${1-}" = ready ] && [ -z "${BDW_NO_WAKE-}" ]; then
   # shellcheck disable=SC2086 # IDs ohne Leerzeichen, eine je Wort
   [ -n "$ids" ] && bd undefer $ids >/dev/null 2>&1
 fi
+# Schließsperre des Projekts: Liegt beads.close-check.mjs im Projekt, entscheidet es vor `close`/`done` und
+# vor `update --status closed`, ob das Issue fertig ist (Exit 0). So kann ein Worker nichts schließen, was
+# laut Projekt noch offene Punkte hat. Der Leitstand (Klick des Users) setzt BDW_NO_CLOSE_CHECK=1.
+if [ -z "${BDW_NO_CLOSE_CHECK-}" ]; then
+  closing=
+  case ${1-} in
+    close | done) closing=1 ;;
+    update)
+      prev=
+      for arg in "$@"; do
+        case $prev$arg in --status=closed | -s=closed | -sclosed | '--status closed' | '-s closed') closing=1 ;; esac
+        case $arg in --status | -s) prev="$arg " ;; *) prev= ;; esac
+      done ;;
+  esac
+  check=$(dirname "$0")/../../beads.close-check.mjs
+  if [ -n "$closing" ] && [ -f "$check" ]; then
+    node "$check" "$@" || exit 1
+  fi
+fi
 exec bd "$@"

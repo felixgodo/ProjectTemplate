@@ -747,6 +747,36 @@ case $1 in list) printf '%s' "$FAKE_DEFERRED" ;; undefer) [ -z "$FAKE_UNDEFER_FA
   assert.deepEqual(run(['ready'], { BDW_NO_WAKE: '1' }).calls, ['ready']);
 });
 
+test('bdw close/done/update --status closed: beads.close-check.mjs entscheidet, andere Befehle nicht', () => {
+  const r = join(dir, 'bdwclose');
+  mkdirSync(join(r, 'scripts/beadskit'), { recursive: true });
+  copyFileSync(join(here, 'bdw'), join(r, 'scripts/beadskit/bdw'));
+  const bin = join(dir, 'bdclosebin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'bd'), '#!/bin/sh\necho "bd $*"\n');
+  chmodSync(join(bin, 'bd'), 0o755);
+  const run = (args, extra = {}) => spawnSync(join(r, 'scripts/beadskit/bdw'), args, {
+    cwd: dir, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, BEADS_DIR: '/x/.beads', BDW_NO_WAKE: '1', ...extra },
+  });
+  // ohne Prüfskript wie bisher
+  assert.equal(run(['close', 'x-1']).stdout, 'bd close x-1\n');
+  writeFileSync(join(r, 'beads.close-check.mjs'), `const a = process.argv.slice(2);
+if (a.includes('x-1')) { console.error('offen: ' + a.join('|')); process.exit(1); }`);
+  for (const args of [['close', 'x-1', '--reason', 'a b'], ['done', 'x-1'], ['update', 'x-1', '--status', 'closed'],
+    ['update', 'x-1', '--status=closed'], ['update', 'x-1', '-s', 'closed'], ['update', 'x-1', '-s=closed'], ['update', 'x-1', '-sclosed']]) {
+    const res = run(args);
+    assert.equal(res.status, 1, args.join(' '));
+    assert.equal(res.stdout, '', args.join(' '));
+    assert.equal(res.stderr, `offen: ${args.join('|')}\n`);
+  }
+  // erlaubt: anderes Issue, andere Befehle, anderer Status, Klick des Users
+  assert.equal(run(['close', 'x-2']).stdout, 'bd close x-2\n');
+  assert.equal(run(['note', 'x-1', 'closed']).stdout, 'bd note x-1 closed\n');
+  assert.equal(run(['update', 'x-1', '--status', 'open']).stdout, 'bd update x-1 --status open\n');
+  assert.equal(run(['update', 'x-1', '--title', 'closed']).stdout, 'bd update x-1 --title closed\n');
+  assert.equal(run(['close', 'x-1'], { BDW_NO_CLOSE_CHECK: '1' }).stdout, 'bd close x-1\n');
+});
+
 test('stop beendet auch Terminal-Worker: SIGTERM, dann das tmux-Fenster; aktive nur mit --force', () => {
   const { root, workers } = testRepo();
   const spawnSleep = () => Number(execFileSync('sh', ['-c', 'sleep 60 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' }).trim());

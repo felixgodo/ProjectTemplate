@@ -13,6 +13,8 @@ on a clean checkout of their base branch are skipped.
 ```
 beads.project.sh        in the project: name, slug, target branch, roles, workspaces, modules, repos
 beads.leitstand.mjs     in the project, optional: buttons, extra lists, links and texts for the Leitstand
+beads.close-check.mjs   in the project, optional: decides before a worker closes an issue (exit 0 = allowed);
+                        `bdw` passes its arguments, the Leitstand (user) skips it with BDW_NO_CLOSE_CHECK=1
 scripts/beadskit/
   bdw                   bd with the worktree name as actor; before `ready` it wakes expired deferrals
                         (`defer --until`, status deferred), which bd itself leaves lying
