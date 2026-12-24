@@ -1360,6 +1360,18 @@ export async function json(cmd, args, cwd, env, { maxBuffer = MAX_OUTPUT, warn =
   }
 }
 
+/**
+ * Alle Issues fürs Board: geschlossene ohne Freitext (Notizen, Beschreibung, Design), das sind über
+ * 60 % der Daten und nur die Detailansicht zeigt sie (bd show). Offene bekommen ihn aus der zweiten
+ * Abfrage, daraus kommen Entscheidungen und Rückfragen. null, wenn eine Abfrage scheitert.
+ */
+export async function loadIssues(bd) {
+  const [all, open] = await Promise.all([bd(['list', '--all', '--brief', '-n', '0']), bd(['list', '-n', '0'])]);
+  if (!Array.isArray(all) || !Array.isArray(open)) return null;
+  const texts = new Map(open.map((i) => [i.id, i]));
+  return all.map((i) => (i.status !== 'closed' && texts.has(i.id) ? { ...texts.get(i.id), ...i } : i));
+}
+
 const exists = (p) => access(p).then(() => true, () => false);
 // eslint-disable-next-line no-control-regex
 const stripAnsi = (s) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)/g, '');
@@ -1801,7 +1813,7 @@ function startServer(token, selfRoot) {
     const { bd } = tools(cfg);
     const conf = await hostsConf();
     const [issues, slot, perHost, pr, { drain, threshold, intervals }] = await Promise.all([
-      bd(['list', '--all', '-n', '0']),
+      loadIssues(bd),
       bd(['merge-slot', 'check']),
       hostWorkers(p, conf),
       ws.prs ? pullRequests(cfg) : Promise.resolve({ prs: [], merged: [], ok: true }),

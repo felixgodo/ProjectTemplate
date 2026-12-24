@@ -390,7 +390,7 @@ async function slowData(root, cfg, workspaces, bd) {
   const hit = slowCache.get(root);
   if (hit && Date.now() - hit.at < SLOW_MS) return hit.value;
   const [issues, prLists] = await Promise.all([
-    bd(['list', '--all', '-n', '0']),
+    bd(['list', '--all', '--brief', '-n', '0']),
     Promise.all(cfg.repos.map(async (r) => {
       const list = await json('gh', ['pr', 'list', '--state', 'open', '--json',
         'number,title,url,mergeable,headRefName,isDraft,createdAt,statusCheckRollup'], { cwd: r.path });
