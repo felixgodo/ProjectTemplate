@@ -11,6 +11,8 @@ Ziel-Branch stehen, überspringt `--apply`.
 ```
 beads.project.sh        im Projekt: Name, Slug, Ziel-Branch, Rollen, Workspaces, Module, Repos
 beads.leitstand.mjs     im Projekt, optional: Knöpfe, Zusatzlisten, Links und Texte für den Leitstand
+beads.close-check.mjs   im Projekt, optional: entscheidet, ob ein Worker ein Issue schließen darf (Exit 0 = ja);
+                        `bdw` reicht seine Argumente durch, der Leitstand (User) überspringt sie mit BDW_NO_CLOSE_CHECK=1
 scripts/beadskit/
   bdw                   bd mit Worktree-Name als Actor; vor `ready` weckt er abgelaufene Rückstellungen
                         (`defer --until`, Status deferred), die bd selbst liegen lässt

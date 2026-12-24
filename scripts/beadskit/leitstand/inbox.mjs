@@ -1965,12 +1965,13 @@ function startServer(token, selfRoot) {
     return true;
   }
 
-  // Führt die bdw-Schritte nacheinander aus; bricht beim ersten Fehler ab
+  // Führt die bdw-Schritte nacheinander aus; bricht beim ersten Fehler ab. Hier entscheidet der User:
+  // die Schließsperre des Projekts (beads.close-check.mjs) gilt nur für Worker.
   async function runSteps(res, t, steps) {
     let out = '';
     for (const args of steps) {
       try {
-        const r = await run(t.bdw, args, { cwd: t.root, env, timeout: 30_000 });
+        const r = await run(t.bdw, args, { cwd: t.root, env: { ...env, BDW_NO_CLOSE_CHECK: '1' }, timeout: 30_000 });
         out += r.stdout;
       } catch (e) {
         return send(res, 500, { error: `bdw ${args[0]} fehlgeschlagen: ${(e.stderr || e.message).trim()}` });
