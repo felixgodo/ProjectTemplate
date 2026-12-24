@@ -21,6 +21,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  MAX_OUTPUT,
   buildWorkspaces, CONF_DIR, groupIssues, isBoardIssue, localWorkers, mapRoot, mergeHostWorkers, normalizeConfig,
   normalizeExt, parseHostsConf, parseMarkers, parseProjectList, parsePrompt, prSummary, remoteCommand,
 } from './inbox.mjs';
@@ -343,7 +344,7 @@ function fitAnsi(t, n) {
 
 async function json(cmd, args, opts = {}) {
   try {
-    const { stdout } = await run(cmd, args, { maxBuffer: 64 * 1024 * 1024, timeout: 20_000, ...opts });
+    const { stdout } = await run(cmd, args, { maxBuffer: MAX_OUTPUT, timeout: 20_000, ...opts });
     return JSON.parse(stdout || 'null');
   } catch {
     return null;
@@ -374,7 +375,7 @@ async function hostWorkers(root, workspaces, conf) {
     if (!there) return { ...base, ok: false, error: 'Ordner dort unbekannt (hosts.conf)' };
     try {
       const { stdout } = await run('ssh', [...SSH_OPTS, h.ssh, remoteCommand(there, 'scripts/beadskit/leitstand/host-agent.mjs', ['workers'])],
-        { timeout: 15_000, maxBuffer: 64 * 1024 * 1024 });
+        { timeout: 15_000, maxBuffer: MAX_OUTPUT });
       return { ...base, ok: true, workers: JSON.parse(stdout) };
     } catch (e) {
       return { ...base, ok: false, error: String(e.stderr || e.message).trim().split('\n').at(-1) };

@@ -7,7 +7,7 @@ import {
   planIssueAction, planRestarts, planRunnerAction, planWorkerAction, prSummary, publicConfig, readBody, repoOfIssue,
   RESTART_COOLDOWN_MS, safeEqual, signSession, today, verifySession, hashPassword, parsePasswordLine, verifyPassword,
   workerRe, wsOfIssue, parseHostsConf, mapRoot, shQuote, remoteCommand, mergeHostWorkers, parseMarkers, routeWorkerAction,
-  parsePrompt, parseDecision, decisionOf, collectServers, collectSystems, QUICK, waitsOf, validInterval, loopInterval,
+  parsePrompt, parseDecision, decisionOf, collectServers, collectSystems, QUICK, waitsOf, validInterval, loopInterval, json,
 } from './inbox.mjs';
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -1121,4 +1121,20 @@ test('waitsOf: blocks-Abhängigkeiten mit Titel, Status und Phase, offene zuerst
   ]);
   assert.deepEqual(waitsOf({}, byId), []);
   assert.deepEqual(waitsOf({ dependencies: [{ depends_on_id: 'epic', type: 'parent-child' }] }, byId), []);
+});
+
+test('json: Ausgaben über 64 MiB kommen an, Fehler landen einmal mit Grund im Log', async () => {
+  const big = await json(process.execPath, ['-e', 'process.stdout.write(JSON.stringify("x".repeat(65 * 1024 * 1024)))']);
+  assert.equal(big?.length, 65 * 1024 * 1024);
+  const logs = [];
+  const opts = { maxBuffer: 10, warn: (m) => logs.push(m) };
+  const args = ['-e', 'console.log(JSON.stringify("x".repeat(100)))'];
+  assert.equal(await json(process.execPath, args, undefined, undefined, opts), null);
+  assert.equal(await json(process.execPath, args, undefined, undefined, opts), null);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /maxBuffer/);
+  // nach einem Erfolg wird derselbe Fehler wieder gemeldet
+  assert.equal((await json(process.execPath, args)).length, 100);
+  await json(process.execPath, args, undefined, undefined, opts);
+  assert.equal(logs.length, 2);
 });

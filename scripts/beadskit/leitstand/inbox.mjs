@@ -1338,11 +1338,24 @@ export function clientIp(req) {
   return local && /^[0-9a-f.:]{3,45}$/i.test(ip) ? ip : null;
 }
 
-async function json(cmd, args, cwd, env) {
+/** Obergrenze je Programmausgabe: `bd list --all` wächst mit jedem geschlossenen Issue (Spot 12/2026: 68 MB). */
+export const MAX_OUTPUT = 512 * 1024 * 1024;
+
+const jsonErrors = new Map();
+/** JSON-Ausgabe eines Programms, null bei Fehler. Der Grund steht im Log, bei jeder Abfrage gleich nur einmal. */
+export async function json(cmd, args, cwd, env, { maxBuffer = MAX_OUTPUT, warn = console.warn } = {}) {
+  const key = [cwd, cmd, ...args].join(' ');
   try {
-    const { stdout } = await run(cmd, args, { cwd, env, maxBuffer: 64 * 1024 * 1024, timeout: 30_000 });
-    return JSON.parse(stdout || 'null');
-  } catch {
+    const { stdout } = await run(cmd, args, { cwd, env, maxBuffer, timeout: 30_000 });
+    const value = JSON.parse(stdout || 'null');
+    jsonErrors.delete(key);
+    return value;
+  } catch (e) {
+    const why = `${e.killed ? 'Zeitlimit: ' : ''}${e.message}`.slice(0, 500);
+    if (jsonErrors.get(key) !== why) {
+      jsonErrors.set(key, why);
+      warn(`Leitstand: ${[cmd, ...args].join(' ')}: ${why}`);
+    }
     return null;
   }
 }
@@ -1559,7 +1572,7 @@ function startServer(token, selfRoot) {
    * im selben Projekt auf dem anderen Rechner (Ordner über HOST_<h>_ROOT umgerechnet).
    */
   async function onHost(conf, host, root, cmd, args, { timeout = 30_000 } = {}) {
-    const opts = { timeout, maxBuffer: 64 * 1024 * 1024 };
+    const opts = { timeout, maxBuffer: MAX_OUTPUT };
     if (!conf || !host || host === conf.self) return run(join(root, cmd), args, { cwd: root, ...opts });
     const self = conf.hosts.find((h) => h.name === conf.self);
     const h = conf.hosts.find((x) => x.name === host);
