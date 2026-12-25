@@ -3,7 +3,7 @@
 # Teil des beadskit aus dem ProjectTemplate – nicht im Projekt ändern.
 # Version des actions-runner-Images (Basis für runner-server und runner-pool)
 # shellcheck disable=SC2034
-RUNNER_VERSION=2.337.0
+RUNNER_VERSION=2.339.1
 
 # Erwartet: VERSION, EXTRA_APT (dockerfile), SLICE, CI_CPUS, CI_MEM (slice_script), SLICE, DIR (usage_script).
 
