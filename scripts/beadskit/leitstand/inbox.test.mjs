@@ -7,7 +7,7 @@ import {
   planIssueAction, planRestarts, planRunnerAction, planWorkerAction, prSummary, publicConfig, readBody, repoOfIssue,
   RESTART_COOLDOWN_MS, safeEqual, signSession, today, verifySession, hashPassword, parsePasswordLine, verifyPassword,
   workerRe, wsOfIssue, parseHostsConf, mapRoot, shQuote, remoteCommand, mergeHostWorkers, parseMarkers, routeWorkerAction,
-  parsePrompt, parseDecision, decisionOf, collectServers, collectSystems, QUICK, waitsOf, validInterval, loopInterval, json,
+  parsePrompt, parseDecision, decisionOf, collectServers, collectSystems, QUICK, waitsOf, validInterval, loopInterval, json, loadIssues,
 } from './inbox.mjs';
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -1137,4 +1137,21 @@ test('json: Ausgaben über 64 MiB kommen an, Fehler landen einmal mit Grund im L
   assert.equal((await json(process.execPath, args)).length, 100);
   await json(process.execPath, args, undefined, undefined, opts);
   assert.equal(logs.length, 2);
+});
+
+test('loadIssues: geschlossene ohne Freitext, offene mit; Status aus der Gesamtliste', async () => {
+  const calls = [];
+  const all = [{ id: 'a-1', status: 'open', title: 'neu' }, { id: 'a-2', status: 'closed' }, { id: 'a-3', status: 'closed' }, { id: 'a-4', status: 'pinned' }];
+  const open = [{ id: 'a-1', status: 'open', title: 'alt', notes: 'n', description: 'd' }, { id: 'a-3', status: 'open', notes: 'n' }];
+  const bd = async (args) => { calls.push(args.join(' ')); return args.includes('--all') ? all : open; };
+  assert.deepEqual(await loadIssues(bd), [
+    { id: 'a-1', status: 'open', title: 'neu', notes: 'n', description: 'd' },
+    { id: 'a-2', status: 'closed' },
+    { id: 'a-3', status: 'closed' }, // zwischen den Abfragen geschlossen
+    { id: 'a-4', status: 'pinned' },
+  ]);
+  assert.deepEqual(calls.sort(), ['list --all --brief -n 0', 'list -n 0']);
+  // fehlt eine der beiden Listen, gilt beads als nicht erreichbar statt still unvollständig
+  assert.equal(await loadIssues(async (a) => (a.includes('--all') ? all : null)), null);
+  assert.equal(await loadIssues(async (a) => (a.includes('--all') ? null : open)), null);
 });
