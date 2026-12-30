@@ -21,7 +21,8 @@ scripts/devkit/
   lib/pack.sh       Prüfsummen, VERSION-Datei, Zip · generisches Release, Installationspaket
   lib/remote.sh     SSH (eine Verbindung, Anmeldung per Schlüssel oder einmal per Passwort;
                     DK_SSH_CTL ist exportiert, aufgerufene Skripte benutzen sie mit),
-                    Upload mit Prüfsumme · generisches Deploy
+                    Upload mit Prüfsumme, geht nach einem Verbindungsabbruch weiter
+                    (dk_remote_upload) · generisches Deploy
   installer/        setup.sh (läuft auf dem Zielrechner) und INSTALL.txt fürs Paket – siehe „Installer“
 ```
 

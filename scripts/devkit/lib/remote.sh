@@ -61,7 +61,9 @@ dk_remote_open() {
     DK_SSH_OWN=1
   fi
   export DK_SSH_CTL
-  DK_SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$DK_SSH_CTL/%C" -o ControlPersist=1800 -o ConnectTimeout=10)
+  # ServerAlive: Eine tote Verbindung (Mobilfunk, Netzwechsel) fällt nach 2 Minuten auf, statt zu hängen.
+  DK_SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$DK_SSH_CTL/%C" -o ControlPersist=1800 -o ConnectTimeout=10
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=8)
   # ControlPersist: Zwischen Anmeldung und Upload liegt oft ein Build – solange bleibt die
   # Verbindung offen, damit das Passwort nur einmal nötig ist. dk_remote_close beendet sie.
   DK_SCP_OPTS=(-o "ControlPath=$DK_SSH_CTL/%C")
@@ -78,10 +80,26 @@ dk_remote_open() {
   [ "$uid" = 0 ] || DK_SUDO="sudo "
 }
 
+# Beendet die Hintergrundverbindung. Bei toter Leitung wartet "-O exit" auf den Server, deshalb wird
+# sie nach 2 Sekunden hart beendet (SIGTERM ignoriert ssh in diesem Zustand).
+dk_ssh_exit() {
+  local master asker i
+  master="$(ssh "${DK_SSH_OPTS[@]}" -O check "$DK_SSH_HOST" 2>&1 | sed -n 's/.*(pid=\([0-9]*\)).*/\1/p')" || true
+  [ -n "$master" ] || return 0
+  ssh "${DK_SSH_OPTS[@]}" -O exit "$DK_SSH_HOST" >/dev/null 2>&1 &
+  asker=$!
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$asker" 2>/dev/null || break
+    [ "$i" -lt 10 ] || kill -9 "$master" 2>/dev/null || true
+    sleep 0.2
+  done
+  wait "$asker" 2>/dev/null || true
+}
+
 dk_remote_close() {
   [ -n "$DK_SSH_CTL" ] || return 0
   [ "$DK_SSH_OWN" = 1 ] || return 0
-  ssh "${DK_SSH_OPTS[@]}" -O exit "$DK_SSH_HOST" 2>/dev/null || true
+  dk_ssh_exit
   rm -rf "$DK_SSH_CTL"
   DK_SSH_CTL=""
 }
@@ -93,13 +111,73 @@ dk_remote_tty() {
   else ssh "${DK_SSH_OPTS[@]}" "$DK_SSH_HOST" "$@"; fi
 }
 
-# dk_remote_upload <datei> <verzeichnis auf dem server> – lädt hoch und vergleicht die Prüfsumme
+# Nach einem Verbindungsabbruch neu anmelden. Nach dem Passwort fragt ssh nur, wenn der Server wieder
+# antwortet und die Anmeldung ohne Eingabe ablehnt – nicht bei jedem Versuch ohne Netz.
+# Fehlerausgabe in eine Datei statt $(…): Die Hintergrundverbindung hielte die Pipe offen.
+dk_remote_reconnect() {
+  local log="$DK_SSH_CTL/reconnect.log"
+  dk_ssh_exit
+  ssh "${DK_SSH_OPTS[@]}" -o BatchMode=yes "$DK_SSH_HOST" true 2>"$log" && return 0
+  grep -q 'Permission denied' "$log" || return 1
+  dk_ssh_login
+}
+
+# dk_remote_upload <datei> <verzeichnis auf dem server> – lädt hoch und vergleicht die Prüfsumme.
+# Bricht die Verbindung ab, geht es nach dem Neuverbinden an der Abbruchstelle weiter. Aufgegeben wird
+# erst nach DK_UPLOAD_TRIES (20) Versuchen in Folge ohne Fortschritt, Pause DK_UPLOAD_WAIT (5) Sekunden.
 dk_remote_upload() {
-  local file="$1" dir="$2" local_sum remote_sum
-  local_sum="$(dk_sha256 "$file")"
-  scp -q "${DK_SCP_OPTS[@]}" "$file" "$DK_SSH_HOST:$dir/"
-  remote_sum="$(dk_remote "sha256sum $(dk_q "$dir/$(basename "$file")")" | cut -d' ' -f1)"
-  [ "$remote_sum" = "$local_sum" ] || die "Prüfsumme stimmt nicht ($remote_sum) – Upload abgebrochen?"
+  local old_int rc=0
+  need sftp
+  # sftp fängt Strg+C selbst ab und endet normal – ohne Trap liefe die Schleife einfach weiter.
+  old_int="$(trap -p INT)"
+  trap 'exit 130' INT
+  dk_upload_loop "$1" "$2" || rc=$?
+  trap - INT
+  [ -z "$old_int" ] || eval "$old_int"
+  return "$rc"
+}
+
+dk_upload_loop() {
+  local file="$1" target total sum have part last=0 tries=0 restarted=0 cmd rc
+  target="$2/$(basename "$file")"
+  total="$(wc -c <"$file" | tr -d '[:space:]')"
+  sum="$(dk_sha256 "$file")"
+  while :; do
+    rc=0
+    # Größe und Prüfsumme dessen, was schon auf dem Server liegt ("0 -" = nichts)
+    part="$(dk_remote "f=$(dk_q "$target"); if [ -s \"\$f\" ]; then echo \"\$(wc -c <\"\$f\") \$(sha256sum <\"\$f\")\"; else echo '0 -'; fi")" || rc=$?
+    if [ "$rc" = 0 ]; then
+      read -r have part _ <<<"$part"
+      [ "$have" != "$total" ] || [ "$part" != "$sum" ] || return 0
+      if [ "$have" -gt 0 ] && { [ "$have" -ge "$total" ] || [ "$(head -c "$have" "$file" | dk_sha256 -)" != "$part" ]; }; then
+        # Der Rest stammt nicht von dieser Datei: einmal von vorn, danach stimmt etwas anderes nicht
+        [ "$restarted" = 0 ] || die "Prüfsumme stimmt nicht ($part statt $sum): $DK_SSH_HOST:$target"
+        restarted=1; have=0; last=0
+        dk_remote "rm -f $(dk_q "$target")" || true
+      fi
+      [ "$have" -le "$last" ] || tries=0
+      last="$have"
+      cmd=put
+      if [ "$have" -gt 0 ]; then
+        cmd=reput
+        info "Upload geht bei $((have / 1048576)) von $((total / 1048576)) MB weiter"
+      fi
+      printf '%s "%s" "%s"\n' "$cmd" "$file" "$target" | sftp "${DK_SCP_OPTS[@]}" "$DK_SSH_HOST" || rc=$?
+      if [ "$rc" = 0 ]; then
+        # sftp meldet abgelehnte Dateien nur als Text. Ist nichts dazugekommen, hilft kein neuer Versuch.
+        part="$(dk_remote "wc -c <$(dk_q "$target")" 2>/dev/null | tr -d '[:space:]')" || part=''
+        [ "${part:-0}" -le "$have" ] || continue
+        ! dk_remote true 2>/dev/null \
+          || die "$DK_SSH_HOST nimmt die Datei nicht an: $target (Speicherplatz? Rechte?)"
+      fi
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -lt "${DK_UPLOAD_TRIES:-20}" ] \
+      || die "Upload nach $DK_SSH_HOST abgebrochen: $tries Versuche ohne Fortschritt ($((last / 1048576)) von $((total / 1048576)) MB)."
+    warn "Verbindung zu $DK_SSH_HOST abgebrochen – neuer Versuch in ${DK_UPLOAD_WAIT:-5} s"
+    sleep "${DK_UPLOAD_WAIT:-5}"
+    dk_remote_reconnect || true
+  done
 }
 
 # ---------------------------------------------------------------- generisches Deploy
@@ -178,7 +256,7 @@ dk_std_deploy() {
 
   if [ "$DK_OPT_DRY_RUN" = 1 ]; then
     step "Dry-run – es wird nichts hochgeladen und nichts verändert"
-    info "scp ${zip#"$ROOT"/} $HOST:<temporäres Verzeichnis>/   (mit Prüfsummenvergleich)"
+    info "sftp ${zip#"$ROOT"/} $HOST:<temporäres Verzeichnis>/   (setzt nach Abbruch fort, mit Prüfsummenvergleich)"
     info "ssh $HOST: unzip $name.zip && ${DK_SUDO}$name/setup.sh $args"
     info "danach das temporäre Verzeichnis löschen und den Stand zeigen"
     return 0
