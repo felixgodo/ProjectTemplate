@@ -21,7 +21,8 @@ scripts/devkit/
   lib/pack.sh       checksums, VERSION file, zip · generic release, installation package
   lib/remote.sh     SSH (one connection, login by key or once by password;
                     DK_SSH_CTL is exported, scripts called from it reuse it),
-                    upload with checksum · generic deploy
+                    upload with checksum that resumes after a dropped connection
+                    (dk_remote_upload) · generic deploy
   installer/        setup.sh (runs on the target machine) and INSTALL.txt for the package – see "Installer"
 ```
 
